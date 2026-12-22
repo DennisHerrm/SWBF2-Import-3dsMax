@@ -70,6 +70,11 @@ banks takes a few seconds.
   sets the number of frames between clips.
 - With **Note track** on, each clip also gets a start and end key, named after
   the clip, in a note track. The *Sequence* list then jumps to each clip.
+- With **Game range** on (the default), each clip is cut to the part the game
+  actually plays. Many clips, for example hit reactions, get-ups and jumps,
+  carry a few lead-in frames before that part, and those frames often start in
+  a different pose. Turn it off to load the full clip. The frame count in the
+  list follows this setting.
 
 ### Settings
 
@@ -88,9 +93,6 @@ The index, clip cache and imported textures are also stored in
 
 ## Known limitations
 
-- 8 animation clips (VBR codec with a constant palette of more than 256 values,
-  e.g. some General Grievous get-up clips) can't be decoded yet. They are skipped
-  and a note is written to the log.
 - Vehicle parts that the game doesn't attach to bones are imported as rigid
   meshes.
 - Level geometry is not supported. First-person models are listed but have been

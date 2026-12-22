@@ -104,6 +104,9 @@ bool IstKulisse(const std::string& schluessel, size_t meshsets) {
 
 std::string ProfilFuer(const std::string& schluessel) {
     const std::string k = Klein(schluessel);
+    // 1.47.0: Jetpack-Truppen wie im Fenster (vor "trooper" -> #assault)
+    if (k.find("jumptrooper") != std::string::npos || k.find("jettrooper") != std::string::npos ||
+        k.find("jumpcop") != std::string::npos || k.find("jump_cop") != std::string::npos) return "#jetpack";
     if (k.find("assault") != std::string::npos || k.find("stormtrooper") != std::string::npos ||
         k.find("rifle") != std::string::npos || k.find("trooper") != std::string::npos) return "#assault";
     if (k.find("heavy") != std::string::npos) return "#heavy";
@@ -242,7 +245,7 @@ int Bericht(int argc, char** argv) {
     size_t figMit = 0, figOhne = 0, figKulisse = 0;
     std::vector<std::string> figLeer;
     // Die Klassenprofile gehoeren mit in den Bericht (sie stehen auch im Fenster).
-    for (const char* p2 : { "#assault", "#heavy", "#officer", "#specialist", "#droid" }) jeSchluessel.emplace(p2, 0);
+    for (const char* p2 : { "#assault", "#heavy", "#officer", "#specialist", "#droid", "#jetpack" }) jeSchluessel.emplace(p2, 0);
     std::map<std::string, std::set<std::string>> spielCache;      // Schluessel -> Clips vom Spiel
     for (const auto& kv : jeSchluessel) {
         const std::string& figur = kv.first;

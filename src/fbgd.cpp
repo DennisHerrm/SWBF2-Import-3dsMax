@@ -70,7 +70,12 @@ struct RohKlasse {
     std::vector<GdFeld> felder;
 };
 
-bool LiesKlasse(const std::vector<uint8_t>& d, size_t pos, bool be, RohKlasse& k) {
+// basis: Stelle der Klassenzahl in REF2/REFL. Die Klassen sind RELATIV dazu
+// auf acht ausgerichtet (1.48.0). In den antstate-Baenken liegt die Zahl auf
+// einer durch acht teilbaren Stelle, dort ist das dasselbe wie absolut; in den
+// Fahrzeug-/Zerstoerungsbaenken mit GD.REFL nicht - dort verlor der Leser nach
+// der ersten Klasse den Faden ("1 von 51 Klassen").
+bool LiesKlasse(const std::vector<uint8_t>& d, size_t pos, size_t basis, bool be, RohKlasse& k) {
     if (pos + kKlassenkopf > d.size()) return false;
     k.pos = pos;
     k.groesse = U32(d, pos + 12, be);
@@ -108,9 +113,8 @@ bool LiesKlasse(const std::vector<uint8_t>& d, size_t pos, bool be, RohKlasse& k
         g.name = CStr(d, st + nameVersatz);
         k.felder.push_back(g);
     }
-    size_t ende = pos + strOff + strLen;
-    ende = (ende + 7) / 8 * 8;
-    k.ende = ende;
+    const size_t ende = pos + strOff + strLen;
+    k.ende = basis + (ende - basis + 7) / 8 * 8;
     return true;
 }
 
@@ -120,10 +124,17 @@ bool LiesBank(const std::vector<uint8_t>& daten, Bank& aus, std::string& fehler)
     if (daten.size() < 32) { fehler = "keine GD-Bank: zu klein"; return false; }
     // Der Kopf ist GROSS-ENDIG.
     aus.paketTyp = U32(daten, 0, true);
-    aus.datenVersatz = U32(daten, 4, true);
-    aus.reflTyp = U32(daten, 8, true);
-    aus.unterZahl = U32(daten, 12, true);
-    aus.unterKapazitaet = U32(daten, 16, true);
+    // 1.48.0: Baenke ausserhalb der ANT-Zustaende (Fahrzeuge wie die
+    // Spinnendroiden und der SPHA-T, Requisiten, Zerstoerungen - 33 Stueck)
+    // haben keinen 36-Byte-Kopf: nach dem Pakettyp beginnt sofort der GD-Strom
+    // ("00 00 00 02 GD.STRM"). Vorher wurden sie still verworfen.
+    const bool ohneKopf = std::memcmp(daten.data() + 4, "GD.", 3) == 0;
+    if (!ohneKopf) {
+        aus.datenVersatz = U32(daten, 4, true);
+        aus.reflTyp = U32(daten, 8, true);
+        aus.unterZahl = U32(daten, 12, true);
+        aus.unterKapazitaet = U32(daten, 16, true);
+    }
     const size_t kopfGroesse = 36;
 
     if (aus.datenVersatz + 7 > daten.size() ||
@@ -170,6 +181,7 @@ bool LiesBank(const std::vector<uint8_t>& daten, Bank& aus, std::string& fehler)
         const bool be = !ref->kleinEndig;
         size_t p = ref->pos + 12;               // nach Marke (8) und Gesamtgroesse (4)
         if (ref->marke == "GD.REFL") p += 4;
+        const size_t basis = p;
         const int64_t anzahl = Versatz(I64(daten, p, be));
         p += 8;
         if (anzahl >= 0 && anzahl < 4096) {
@@ -177,7 +189,7 @@ bool LiesBank(const std::vector<uint8_t>& daten, Bank& aus, std::string& fehler)
             std::vector<RohKlasse> klassen;
             for (int64_t k = 0; k < anzahl; ++k) {
                 RohKlasse rk;
-                if (!LiesKlasse(daten, p, be, rk)) {
+                if (!LiesKlasse(daten, p, basis, be, rk)) {
                     char b[80];
                     std::snprintf(b, sizeof b, "REF2 endet vor Klasse %zu", klassen.size());
                     aus.warnungen.push_back(b);
@@ -213,22 +225,30 @@ bool LiesBank(const std::vector<uint8_t>& daten, Bank& aus, std::string& fehler)
     }
 
     // ---- DAT2: je Eintrag ein Datenblock -------------------------
+    // 1.48.0: Die aeltere Form GD.DATA (neben GD.REFL) hat nach der Groesse ein
+    // weiteres Wort - alles danach liegt vier Byte spaeter: Typhash +16,
+    // Klassenhash +32, Datensatz ab +48 (statt +12/+28/+44).
     constexpr size_t kDatensatzVersatz = 44;
     for (const Block& b : aus.bloecke) {
-        if (b.marke != "GD.DAT2") continue;
+        const bool alt = b.marke == "GD.DATA";
+        if (b.marke != "GD.DAT2" && !alt) continue;
         const bool be = !b.kleinEndig;
+        const size_t zusatz = alt ? 4 : 0;
         Eintrag e;
         e.pos = b.pos;
         e.groesse = b.groesse;
-        e.typHash = b.wort0;
-        e.klassenHash = U32(daten, b.pos + 28, be);
+        e.typHash = alt ? b.wort1 : b.wort0;
+        e.klassenHash = U32(daten, b.pos + 28 + zusatz, be);
         const auto it = aus.klassen.find(e.klassenHash);
         if (it != aus.klassen.end()) e.klassenName = it->second.name;
-        e.datensatz = b.pos + kDatensatzVersatz;
+        e.datensatz = b.pos + kDatensatzVersatz + zusatz;
         e.kleinEndig = b.kleinEndig;
+        // GD.DATA: Versaetze zaehlen ab Blockanfang + 16, nicht ab dem Feld
+        // (nachgemessen an "EvalATST_Destruction_01_Despawn_Head_AnimSet_Config").
+        if (alt) e.zeigerBasis = b.pos + 16;
         aus.eintraege.push_back(e);
     }
-    if (!aus.eintraege.empty() && aus.eintraege.size() != aus.unterZahl) {
+    if (!ohneKopf && !aus.eintraege.empty() && aus.eintraege.size() != aus.unterZahl) {
         char b[96];
         std::snprintf(b, sizeof b, "subDataCount %u, aber %zu DAT2-Bloecke",
                       aus.unterZahl, aus.eintraege.size());

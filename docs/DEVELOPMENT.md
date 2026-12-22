@@ -60,7 +60,7 @@ layout.toc / cas.cat ──► catalog: SHA-1 → cas file, offset, size (+ patc
         │
    figure model ───────► skeleton, skin, materials in 3ds Max
         │
-   GD banks (anim) ────► clips (RAW, FRAME, DCT, VBR) → keys on the bones
+   GD banks (anim) ────► clips (RAW, FRAME, DCT, VBR, CURV) → keys on the bones
 ```
 
 Worth knowing:
@@ -100,7 +100,7 @@ Worth knowing:
 | `src/fbtextur.*` | Texture header, mip 0 decoding (BCn via bcdec), PNG output |
 | `src/fbgesicht.*` | Face pose of a character |
 | `src/fbgd.*`, `src/fbgdwerte.*` | GD banks (EA GenericData) holding the animations |
-| `src/fbanim.*` | Animation clips: find, name and decode RAW, FRAME, DCT, VBR |
+| `src/fbanim.*` | Animation clips: find, name and decode RAW, FRAME, DCT, VBR, CURV |
 | `src/fbzuordnung.*` | Assigning animations to a character like the game |
 | `src/fbdump.*` | `.fbmodel` / `.fbanim` dump format (read and write) |
 | `src/swbf2import_max.cpp` | Everything that talks to the 3ds Max SDK: nodes, Skin, materials, keys |
@@ -180,3 +180,43 @@ plugins:
   that decoded to broken rotations are now reported as not decodable. In the
   animation window, Iden no longer takes the vehicle path of the Trident
   droid ("tr-iden-t") and gets the clips the game assigns to her again.
+- Version 1.47.0 assigns Palpatine's clips through the game's own name for
+  him (`emperor`) and adds a "Jetpack trooper" class entry, so all four
+  jetpack characters list their clips.
+- Version 1.48.0 decodes every animation clip in the game (22,046; before,
+  45 failed and 33 banks were skipped):
+  - Banks without the 36-byte header (they start with `00 00 00 02 GD.STRM`)
+    and banks with a `GD.DATA` block are read. In `GD.DATA`, pointers count
+    from the block start + 16.
+  - Arrays of GD sub-structures use the C size of the struct as their stride:
+    the class "size" field is its alignment. Before, every stride was rounded
+    up to 8 bytes, which misread 4-byte structs such as `ChannelGroup`.
+  - CURV clips (`CurveAnimationAsset`, 40 clips: dwarf spider droid, homing
+    spider droid, SPHA-T, Trade Federation core ship legs, some faces) are
+    decoded. Each DOF has 4 slots. Rotations are Euler angles in radians,
+    R = Rz·Ry·Rx (Maya XYZ), and translations are in metres. Keys are frame
+    numbers per channel group, and values are linearly interpolated to every
+    frame. Checked against 4 skeletons: median error 0.00 degrees.
+  - VBR clips with a constant palette of more than 256 values (38 clips, for
+    example 21 General Grievous get-ups) are decoded. The exporter reverses
+    the bytes of each block after its 3 header bytes. With 2-byte palette
+    indices it placed every reversal exactly `palette size` bytes too early.
+    The decoder now undoes the misplaced reversals and applies the correct
+    ones. Compared with the RAW original of the same get-up: median 0.3
+    degrees.
+  - Every clip carries `TrimOffset` and `TrimmedDuration`, and the game plays
+    only that range. 1,209 clips are trimmed by at least one frame at the
+    start (up to 14.5) and 440 at the end. Before the trimmed range, the clip
+    is often in a different pose. In `A_Vader_Jump_Fwd_01` the left hand turns
+    151 degrees from frame 0 to frame 1. The animation window cuts clips to
+    this range by default (*Game range* button), with interpolated boundary
+    keys.
+  - `castool --heldencheck` checks the animations of 20 heroes (3,737 clips):
+    ground contact, jumps at the start and end, loop seams, bone stretch,
+    additive flags, and whether chained clips fit together (Enter -> Loop ->
+    Exit, StrikeN -> StrikeN+1, -> BackToIdle). Chains are compared at the
+    clip end and at the best-matching key of the first clip, because combo
+    strikes switch in the middle of a strike. The remaining differences
+    (for example, the first frame of some strike clips) are in the game
+    data, which the game covers by blending.
+  - Tested in 3ds Max 2027.

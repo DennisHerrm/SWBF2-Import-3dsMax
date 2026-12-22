@@ -17,6 +17,8 @@ package/SWBF2Import/Contents/
 HANDOUT.md
 ENTWICKLUNG.md
 CODING.md
+# Max-Testtreiber (lokale Pfade, eigene Ablage/Protokoll) - nur lokal
+test/
 
 # Ablage/Daten aus dem Spiel nie einchecken
 *.fbmodel

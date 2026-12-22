@@ -41,7 +41,8 @@ struct Kanal {
 
 struct Clip {
     std::string name, bank, klasse, codec, rig;
-    float dauer = 0.0f;
+    float dauer = 0.0f;                    // TrimmedDuration (Bilder)
+    float trimStart = 0.0f;                // 1.48.0: TrimOffset (Bilder) - das Spiel spielt [trimStart, trimStart+dauer]
     int32_t endFrame = -1;
     bool additiv = false;
     std::vector<float> zeiten;
@@ -54,6 +55,7 @@ struct ClipEintrag {
     size_t bank = 0, eintrag = 0;
     std::string name, klasse, codec, key;
     int32_t endFrame = -1;
+    float trimStart = 0.0f, trimDauer = -1.0f;   // 1.48.0: TrimOffset/TrimmedDuration (Bilder; -1 = fehlt)
     // Lesbarer Name und Bildrate aus dem ClipControllerAsset, das auf den
     // Clip verweist (gemessen: 79 261 Controller, alle lesbar, alle mit
     // Verweis "Anim" auf einen Clip). Leer/0, wenn keiner verweist.
@@ -169,5 +171,17 @@ bool SchreibeFbanim(const std::string& utf8Pfad, const Clip& c, std::string& feh
 // true = ersetzt; ersetztGrad ist dann die Gierdrehung, die im Clip stand.
 constexpr double kGrundrichtungGrad = -90.0;
 bool NormiereLaufrichtung(Clip& c, double& ersetztGrad);
+
+// 1.48.0: SPIELBEREICH. Jeder Clip traegt in seiner AnimationAsset-Basis
+// TrimOffset und TrimmedDuration (in Bildern, wie KeyTimes/EndFrame); das
+// Spiel spielt nur [TrimOffset, TrimOffset + TrimmedDuration]. Gemessen an
+// 22 046 Clips: 1209 sind vorn um mindestens 1 Bild beschnitten (bis 14,5),
+// 440 hinten (bis 57,6) - fast alle DCT (Treffer-Reaktionen, Aufstehen,
+// Blocks, Spruenge). Der Vorlauf davor ist die Pose, aus der die Animatoren
+// angesetzt haben, und springt z.B. bei A_Vader_Stand_Sprint_HitReact_* um
+// 80-100 Grad. Diese Funktion schneidet den Clip auf den gespielten Bereich:
+// Randkeys interpoliert (Drehung normiert-linear, sonst linear), Zeiten ab 0.
+// true = beschnitten; vorn/hinten = weggefallene Bilder.
+bool Beschneide(Clip& c, double& vorn, double& hinten);
 
 } // namespace fbanim

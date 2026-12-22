@@ -152,7 +152,7 @@ if(SWBF2_BUILD_TOOL)
         RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/bin"
         RUNTIME_OUTPUT_DIRECTORY_DEBUG   "${CMAKE_BINARY_DIR}/bin")
 
-    add_executable(castool tools/castool.cpp tools/codeclab.cpp tools/bericht.cpp tools/meshprobe.cpp tools/teilbones.cpp tools/clipcheck.cpp)
+    add_executable(castool tools/castool.cpp tools/codeclab.cpp tools/bericht.cpp tools/meshprobe.cpp tools/teilbones.cpp tools/clipcheck.cpp tools/heldencheck.cpp)
     target_link_libraries(castool PRIVATE fbcontainer)
     if(MSVC)
         target_compile_options(castool PRIVATE /EHsc /utf-8 /Zc:__cplusplus)

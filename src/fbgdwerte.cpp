@@ -72,12 +72,19 @@ std::string Hex(const std::vector<uint8_t>& d, size_t p, size_t n) {
     return s;
 }
 
-Wert Zeichenkette(const std::vector<uint8_t>& d, size_t p, bool be) {
+// Ziel eines Array-/Zeichenketten-Deskriptors bei p (Versatz in p+8):
+// relativ zu p+8 (DAT2) oder zur festen Basis des Blocks (GD.DATA, 1.48.0).
+uint64_t Ziel(const std::vector<uint8_t>& d, size_t p, bool be, size_t basis) {
+    const uint64_t off = Off(L64(d, p + 8, be));
+    return basis ? static_cast<uint64_t>(basis) + off : static_cast<uint64_t>(p) + 8 + off;
+}
+
+Wert Zeichenkette(const std::vector<uint8_t>& d, size_t p, bool be, size_t basis = 0) {
     Wert w;
     w.art = Wert::Art::Text;
     if (p + 16 > d.size()) return w;
     const uint32_t laenge = L32(d, p, be);
-    const uint64_t start = static_cast<uint64_t>(p) + 8 + Off(L64(d, p + 8, be));
+    const uint64_t start = Ziel(d, p, be, basis);
     if (laenge > 0 && laenge < 4096 && start < d.size()) {
         size_t ende = std::min<size_t>(d.size(), static_cast<size_t>(start) + laenge);
         std::string s(d.begin() + static_cast<long>(start), d.begin() + static_cast<long>(ende));
@@ -92,6 +99,18 @@ Wert Zeichenkette(const std::vector<uint8_t>& d, size_t p, bool be) {
 const GdKlasse* KlasseNachName(const Bank& b, const std::string& name) {
     for (const auto& kv : b.klassen) if (kv.second.name == name) return &kv.second;
     return nullptr;
+}
+
+// Schrittweite einer Unterstruktur im Array. Das Groessenfeld der Klasse ist
+// ihre AUSRICHTUNG (CurveAnimationAsset::ChannelGroup 2, DefaultDofFloat 4,
+// DefaultDofVector4 16). 1.48.0: vorher immer auf acht aufgerundet - bei der
+// 4-Byte-Struktur ChannelGroup lag ab dem zweiten Element alles daneben.
+uint32_t Schritt(const GdKlasse& u) {
+    uint32_t ende = 0;
+    for (const GdFeld& uf : u.felder) ende = std::max(ende, uf.versatz + uf.elementGroesse);
+    const uint32_t a = u.groesse;
+    if (a == 1 || a == 2 || a == 4 || a == 8 || a == 16) return (ende + a - 1) / a * a;
+    return (ende + 7) / 8 * 8;
 }
 
 } // namespace
@@ -121,6 +140,7 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
     const GdKlasse& k = ki->second;
     const bool be = !e.kleinEndig;
     const size_t r = e.datensatz;
+    const size_t zb = e.zeigerBasis;
     for (const GdFeld& f : k.felder) {
         const size_t p = r + f.versatz;
         const std::string& t = f.typName;
@@ -130,7 +150,7 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
             w.typ = t;
             w.anzahl = L32(d, p, be);
             w.kapazitaet = L32(d, p + 4, be);
-            w.start = static_cast<uint64_t>(p) + 8 + Off(L64(d, p + 8, be));
+            w.start = Ziel(d, p, be, zb);
             const size_t n = hoechstens ? std::min<size_t>(w.anzahl, hoechstens) : w.anzahl;
             if (t == "Key") {
                 if (w.start + static_cast<uint64_t>(w.anzahl) * 8 <= d.size()) {
@@ -151,9 +171,7 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
             } else if (w.anzahl) {
                 const GdKlasse* u = t.empty() ? nullptr : KlasseNachName(b, t);
                 if (u != nullptr && !u->felder.empty()) {
-                    uint32_t schritt = 0;
-                    for (const GdFeld& uf : u->felder) schritt = std::max(schritt, uf.versatz + uf.elementGroesse);
-                    schritt = (schritt + 7) / 8 * 8;
+                    const uint32_t schritt = Schritt(*u);
                     w.werteDa = true;
                     for (size_t i = 0; i < n; ++i) {
                         const uint64_t q = w.start + static_cast<uint64_t>(i) * schritt;
@@ -164,7 +182,7 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
                             const size_t pp = static_cast<size_t>(q) + uf.versatz;
                             if (Groesse(uf.typName) > 0) satz.emplace_back(uf.name, LiesGrundtyp(d, pp, uf.typName, be, false));
                             else if (uf.typName == "Key") { Wert x; x.art = Wert::Art::Hex; x.text = Hex(d, pp, 8); satz.emplace_back(uf.name, x); }
-                            else if (uf.typName == "String") satz.emplace_back(uf.name, Zeichenkette(d, pp, be));
+                            else if (uf.typName == "String") satz.emplace_back(uf.name, Zeichenkette(d, pp, be, zb));
                         }
                         w.saetze.push_back(std::move(satz));
                     }
@@ -177,13 +195,13 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
             Wert x; x.art = Wert::Art::Hex; x.text = Hex(d, p, 8);
             aus.felder.emplace_back(f.name, x);
         } else if (t == "String") {
-            aus.felder.emplace_back(f.name, Zeichenkette(d, p, be));
+            aus.felder.emplace_back(f.name, Zeichenkette(d, p, be, zb));
         }
     }
     // __name
     for (const GdFeld& f : k.felder) {
         if (f.name != "__name") continue;
-        const Wert w = Zeichenkette(d, r + f.versatz, be);
+        const Wert w = Zeichenkette(d, r + f.versatz, be, zb);
         aus.nameDa = w.textDa;
         aus.name = w.text;
         break;
@@ -192,7 +210,11 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
     for (const GdFeld& f : k.felder) {
         if (f.name != "__base") continue;
         const size_t p = r + f.versatz;
-        const uint64_t ziel = static_cast<uint64_t>(p) + Off(L64(d, p, be));
+        // GD.DATA (1.48.0): das Ziel zaehlt ab der Blockbasis und ist selbst
+        // wieder eine Blockbasis (Typhash, +16 Klassenhash, +32 Datensatz);
+        // Zeichenketten darin haengen dann an diesem Ziel.
+        const uint64_t ziel = zb ? static_cast<uint64_t>(zb) + Off(L64(d, p, be)) : static_cast<uint64_t>(p) + Off(L64(d, p, be));
+        const size_t zielBasis = zb ? static_cast<size_t>(ziel) : 0;
         if (!(ziel + 32 < d.size())) break;
         const auto bk = b.klassen.find(L32(d, static_cast<size_t>(ziel) + 16, be));
         if (bk == b.klassen.end()) break;
@@ -202,7 +224,7 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
         for (const GdFeld& bf : bk->second.felder) {
             const size_t q = rb + bf.versatz;
             if (Groesse(bf.typName) > 0 && !bf.istArray) aus.basis.emplace_back(bf.name, LiesGrundtyp(d, q, bf.typName, be, false));
-            else if (bf.name == "__name") aus.basis.emplace_back(bf.name, Zeichenkette(d, q, be));
+            else if (bf.name == "__name") aus.basis.emplace_back(bf.name, Zeichenkette(d, q, be, zielBasis));
             else { Wert x; x.art = Wert::Art::Hex; x.text = Hex(d, q, 8); aus.basis.emplace_back(bf.name, x); }
         }
         break;
@@ -251,11 +273,7 @@ void FelderText(const std::vector<uint8_t>& d, const Bank& b, const Felder& f, c
         else if (Groesse(w.typ) > 0) groesse = static_cast<uint64_t>(Groesse(w.typ));
         else {
             const GdKlasse* u = w.typ.empty() ? nullptr : KlasseNachName(b, w.typ);
-            if (u != nullptr && !u->felder.empty()) {
-                uint32_t s = 0;
-                for (const GdFeld& uf : u->felder) s = std::max(s, uf.versatz + uf.elementGroesse);
-                groesse = (s + 7) / 8 * 8;
-            }
+            if (u != nullptr && !u->felder.empty()) groesse = Schritt(*u);
         }
         std::string summe = "-";
         if (groesse && w.start + static_cast<uint64_t>(w.anzahl) * groesse <= d.size()) {

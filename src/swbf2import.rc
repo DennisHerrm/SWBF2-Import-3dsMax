@@ -67,14 +67,15 @@ BEGIN
     EDITTEXT        IDC_A_ABSTAND, 28, 290, 22, 11, ES_NUMBER | NOT WS_BORDER
     LTEXT           "frames", -1, 54, 291, 26, 10
     PUSHBUTTON      "Note track", IDC_A_NOTIZ, 84, 288, 58, 15, BS_OWNERDRAW | WS_TABSTOP
-    PUSHBUTTON      "Load all to timeline", IDC_A_ALLE, 148, 288, 104, 15, BS_OWNERDRAW | WS_TABSTOP
+    PUSHBUTTON      "Load all to timeline", IDC_A_ALLE, 148, 288, 98, 15, BS_OWNERDRAW | WS_TABSTOP
+    PUSHBUTTON      "Game range", IDC_A_TRIM, 250, 288, 58, 15, BS_OWNERDRAW | WS_TABSTOP
     PUSHBUTTON      "Load", IDC_A_LADEN, 312, 288, 58, 15, BS_OWNERDRAW | WS_TABSTOP
     PUSHBUTTON      "Close", IDCANCEL, 374, 288, 58, 15, BS_OWNERDRAW | WS_TABSTOP
 END
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,46,0,0
- PRODUCTVERSION 1,46,0,0
+ FILEVERSION 1,48,0,0
+ PRODUCTVERSION 1,48,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -87,11 +88,11 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "DH"
             VALUE "FileDescription", "SWBF2 Import - Star Wars Battlefront II (2017) for 3ds Max"
-            VALUE "FileVersion", "1.46.0"
+            VALUE "FileVersion", "1.48.0"
             VALUE "InternalName", "SWBF2Import"
             VALUE "OriginalFilename", "SWBF2Import.dlu"
             VALUE "ProductName", "SWBF2 Import"
-            VALUE "ProductVersion", "1.46.0"
+            VALUE "ProductVersion", "1.48.0"
         END
     END
     BLOCK "VarFileInfo"

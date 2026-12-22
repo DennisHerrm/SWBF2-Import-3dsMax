@@ -68,6 +68,10 @@ struct Eintrag {
     std::string klassenName;
     size_t datensatz = 0;
     bool kleinEndig = true;
+    // 1.48.0: Woran Versaetze (Arrays, Zeichenketten, __base) haengen.
+    // 0 = an ihrer eigenen Stelle (DAT2, wie gehabt); sonst eine feste Stelle
+    // fuer den ganzen Block (GD.DATA: Blockanfang + 16).
+    size_t zeigerBasis = 0;
 };
 
 struct Bank {

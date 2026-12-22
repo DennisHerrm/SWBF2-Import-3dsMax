@@ -67,6 +67,9 @@ std::vector<std::string> Suchwoerter(const std::string& figur) {
         if (k == "officer") return { "officer" };
         if (k == "specialist") return { "sniper", "specialist" };
         if (k == "droid") return { "b1", "b2", "droid" };
+        // 1.47.0: Jetpack-Truppen - actor_weapon_jumptrooper / _rebeljumptrooper /
+        // _resistancejumptrooper, hero_weapon_special_clone_jumptrooper, actor_weapon_jumpcop
+        if (k == "jetpack") return { "jumptrooper", "jumpcop" };
         return { k };
     }
     std::vector<std::string> v{ f };
@@ -80,6 +83,12 @@ std::vector<std::string> Suchwoerter(const std::string& figur) {
         { "lukeskywalker", "luke" }, { "kyloren", "kylo" }, { "obiwankenobi", "obiwan" }, { "idenversio", "iden" },
         { "landocalrissian", "lando" }, { "leiaorgana", "leia" }, { "emperorpalpatine", "palpatine" }, { "emperorpalpatine", "emperor" },
         { "hansolo", "han" },
+        // 1.47.0: Die Figur heisst "palpatine" (characters/hero/palpatine/...),
+        // seine Spieldateien "emperor" (hero_lightsaber_emperor,
+        // actor_lightsaber_emperor, kits/hero/emperor). Ohne dieses Paar las die
+        // Zuordnung 0 EBX, Palpatine bekam keinen einzigen Clip vom Spiel -
+        // nur die 126 mit "Palpatine" im Namen (gemessen 6.12.2026).
+        { "palpatine", "emperor" },
     };
     for (const auto& p : vorname) if (f == p.first) v.push_back(p.second);
     return v;

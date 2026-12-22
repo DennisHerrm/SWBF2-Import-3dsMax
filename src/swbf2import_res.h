@@ -37,4 +37,5 @@
 #define IDC_A_KOPF         1110
 #define IDC_A_SEQUENZ      1111
 #define IDC_A_RIG          1112
+#define IDC_A_TRIM         1113
 /* IDOK = Import, IDCANCEL = Close/Cancel */

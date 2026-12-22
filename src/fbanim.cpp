@@ -98,6 +98,8 @@ bool Quelle::Baue(fbgame::Spiel& spiel, const fbindex::Index& idx, std::string& 
                 c.klasse = e.klassenName;
                 if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "CodecType")) c.codec = fbgd::Codec(w->ganz);
                 c.endFrame = static_cast<int32_t>(Ganz(ds.basis, "EndFrame", -1));
+                if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimOffset")) if (w->art == fbgd::Wert::Art::Gleit) c.trimStart = w->gleit;
+                if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimmedDuration")) if (w->art == fbgd::Wert::Art::Gleit) c.trimDauer = w->gleit;
                 clips_.push_back(c);
             }
         }
@@ -255,7 +257,7 @@ bool VbrLesen(const fbgd::Datensatz& ds, const std::vector<std::string>& namen, 
     const size_t kt = static_cast<size_t>(Zahl1(f, "KeyTimeSize", 0)), karte = static_cast<size_t>(Zahl1(f, "ConstChanMapSize", 0));
     const size_t palGroesse = static_cast<size_t>(Zahl1(f, "ConstPaletteSize", 0));
     const size_t vo = static_cast<size_t>(Zahl1(f, "VectorOffsetSize", 0)), fo = static_cast<size_t>(Zahl1(f, "FloatOffsetSize", 0));
-    const std::vector<uint8_t> d = Bytes1(f, "Data");
+    std::vector<uint8_t> d = Bytes1(f, "Data");
     const std::vector<float> palette = Floats(f, "ConstantPalette");
     const std::vector<long long> bloecke = Ganze(f, "FrameBlockSizes");
     const int anim = 4 * aq + 3 * av + af, konst = 4 * cq + 3 * cv + cf;
@@ -286,6 +288,36 @@ bool VbrLesen(const fbgd::Datensatz& ds, const std::vector<std::string>& namen, 
     const size_t kopf = kt + static_cast<size_t>(konst) * schritt + karte + static_cast<size_t>(anim) * 4 + vo + fo;
     if (kopf + summeBloecke != d.size()) { fehler = "VBR-Aufteilung passt nicht (" + std::to_string(kopf + summeBloecke) + " statt " + std::to_string(d.size()) + " Byte)"; return false; }
     if (static_cast<int>(bloecke.size()) < (keys + 7) / 8 && anim > 0) { fehler = "VBR: zu wenige Bloecke"; return false; }
+    // 1.48.0: Palette > 256 MIT Bloecken. Der Exporter schreibt jeden Block
+    // vorwaerts und dreht danach die Bytes hinter dessen 3 Kopfbytes um (darum
+    // liest RueckLeser von hinten). Bei 2-Byte-Indizes rechnete er die
+    // Blockstellen aber mit 1 Byte je Index - jede Umdrehung landete genau
+    // "konst" Byte zu frueh: im Kopf (Tabellenende, Karte, Deskriptoren
+    // rueckwaerts) und im vorderen Teil der Bloecke. Gemessen an
+    // Battle_Hero_Intro_Han_Face (konst 411, Bloecke ab 1291): Fenster 1 ab
+    // 883 = 1291 - 411 + 3; zurueckgedreht stehen dort die letzten 16
+    // Tabellenindizes (310), die Karte [0 53 2 57 ...] wie beim Leia-Gegenstueck
+    // und Deskriptoren mit fallenden Bitbreiten. Ohne Bloecke (reine Posen)
+    // dreht nichts - deshalb gingen die 49 Posen mit grosser Palette immer.
+    // Behebung: die falschen Umdrehungen zuruecknehmen, die richtigen ausfuehren.
+    if (schritt == 2 && anim > 0 && static_cast<size_t>(konst) <= kopf) {
+        const size_t versatz = static_cast<size_t>(konst);
+        size_t ab = kopf;
+        bool passt = true;
+        for (long long g : bloecke) {
+            const size_t s = ab - versatz;
+            if (g < 3 || s + static_cast<size_t>(g) > d.size()) { passt = false; break; }
+            std::reverse(d.begin() + static_cast<std::ptrdiff_t>(s + 3), d.begin() + static_cast<std::ptrdiff_t>(s + static_cast<size_t>(g)));
+            ab += static_cast<size_t>(g);
+        }
+        if (passt) {
+            ab = kopf;
+            for (long long g : bloecke) {
+                std::reverse(d.begin() + static_cast<std::ptrdiff_t>(ab + 3), d.begin() + static_cast<std::ptrdiff_t>(ab + static_cast<size_t>(g)));
+                ab += static_cast<size_t>(g);
+            }
+        }
+    }
     // Keyzeiten (fehlen sie, liegt jeder Key auf einem Bild).
     // 1.46.0: Die KeyTimeSize Bytes sind ABWECHSELNDE LAUFLAENGEN in Bildern -
     // erst Bilder mit Key, dann Bilder ohne Key, dann wieder mit Key ... Bisher
@@ -645,6 +677,132 @@ bool DctLesen(const fbgd::Datensatz& ds, const std::vector<std::string>& namen, 
                 aus.kanaele.push_back(std::move(kn));
             }
         }
+    }
+    return true;
+}
+
+// CurveAnimationAsset (1.48.0) - Maya-Kurven, gemessen an 40 Clips:
+//  * Je DOF vier Slots: erst NumRotations Drehungen, dann NumVectors Vektoren
+//    (.t/.s), dann NumFloats Floats mit je EINEM Slot. Drehung/Vektor nutzen
+//    die Slots 0..2, Slot 3 kommt nie vor.
+//  * Drehungen sind Euler-Winkel im Bogenmass, R = Rz(z)*Ry(y)*Rx(x) (Maya
+//    XYZ). Gegen die Ruhelage von vier Skeletten (Zwergspinne, Homing-Spinne,
+//    SPHA-T, Kernschiff-Bein): Median 0,00 Grad, alle anderen Folgen 0,3 bis
+//    100 Grad. Verschiebung in Metern wie im Skelett.
+//  * Consts[i] gehoert zu Slot ConstOffsets[i] (nicht sortiert).
+//  * KeysBlocks{NumChannelGroups, KeysCount} -> ChannelGroups{NumKeys,
+//    NumChannels}: jede Gruppe hat eigene Key-Zeiten (aus Keys, der Reihe
+//    nach) und eigene Kanaele (aus ChannelOffsets, der Reihe nach); Values je
+//    Gruppe Key fuer Key, NumChannels Werte je Key. Keys sind Bildnummern,
+//    nicht gleichmaessig, doppelte Zeit = Sprung.
+//  Ausgabe: jedes ganze Bild von 0 bis zum letzten Key, linear zwischen den
+//  Keys der Gruppe (die Kurven sind vom Exporter linear ausgeduennt).
+bool KurveLesen(const fbgd::Datensatz& ds, const std::vector<std::string>& namen, Clip& aus, std::string& fehler) {
+    const fbgd::Felder& f = ds.felder;
+    const long long nRot = Ganz(f, "NumRotations"), nVec = Ganz(f, "NumVectors"), nFl = Ganz(f, "NumFloats");
+    if (nRot < 0 || nVec < 0 || nFl < 0) { fehler = "CURV-Kopf unvollstaendig"; return false; }
+    const size_t slots = static_cast<size_t>(4 * (nRot + nVec) + nFl);
+    const std::vector<long long> keys = Ganze(f, "Keys"), kanalOrt = Ganze(f, "ChannelOffsets"), konstOrt = Ganze(f, "ConstOffsets");
+    const std::vector<float> werte = Floats(f, "Values"), konst = Floats(f, "Consts");
+    if (konstOrt.size() != konst.size()) { fehler = "Consts passen nicht zu ConstOffsets"; return false; }
+
+    // je Slot: konstant oder (Zeiten, Werte)
+    struct Spur { bool da = false, bewegt = false; float fest = 0.0f; std::vector<float> t, v; };
+    std::vector<Spur> spur(slots);
+    for (size_t i = 0; i < konstOrt.size(); ++i) {
+        const long long s = konstOrt[i];
+        if (s < 0 || static_cast<size_t>(s) >= slots) { fehler = "ConstOffsets ausserhalb"; return false; }
+        spur[static_cast<size_t>(s)].da = true;
+        spur[static_cast<size_t>(s)].fest = konst[i];
+    }
+    std::vector<std::pair<int, int>> gruppen;           // NumKeys, NumChannels
+    if (const fbgd::Wert* g = fbgd::Feld(f, "ChannelGroups"))
+        for (const auto& satz : g->saetze) gruppen.push_back({ static_cast<int>(Ganz(satz, "NumKeys")), static_cast<int>(Ganz(satz, "NumChannels")) });
+    size_t gruppenSoll = 0, keysSoll = 0;
+    if (const fbgd::Wert* b = fbgd::Feld(f, "KeysBlocks"))
+        for (const auto& satz : b->saetze) { gruppenSoll += static_cast<size_t>(Ganz(satz, "NumChannelGroups")); keysSoll += static_cast<size_t>(Ganz(satz, "KeysCount")); }
+    if (gruppenSoll != gruppen.size() || keysSoll != keys.size()) {
+        fehler = "KeysBlocks (" + std::to_string(gruppenSoll) + " Gruppen, " + std::to_string(keysSoll) + " Keys) passen nicht zu " +
+                 std::to_string(gruppen.size()) + " Gruppen, " + std::to_string(keys.size()) + " Keys";
+        return false;
+    }
+    size_t kPos = 0, cPos = 0, vPos = 0;
+    long long letzte = 0;
+    for (const auto& g : gruppen) {
+        const size_t nk = static_cast<size_t>(std::max(0, g.first)), nc = static_cast<size_t>(std::max(0, g.second));
+        if (kPos + nk > keys.size() || cPos + nc > kanalOrt.size() || vPos + nk * nc > werte.size()) { fehler = "CURV-Gruppe laeuft ueber das Ende"; return false; }
+        for (size_t c = 0; c < nc; ++c) {
+            const long long s = kanalOrt[cPos + c];
+            if (s < 0 || static_cast<size_t>(s) >= slots) { fehler = "ChannelOffsets ausserhalb"; return false; }
+            Spur& sp = spur[static_cast<size_t>(s)];
+            sp.da = true;
+            sp.bewegt = true;
+            for (size_t k = 0; k < nk; ++k) {
+                sp.t.push_back(static_cast<float>(keys[kPos + k]));
+                sp.v.push_back(werte[vPos + k * nc + c]);
+            }
+        }
+        for (size_t k = 0; k < nk; ++k) letzte = std::max(letzte, keys[kPos + k]);
+        kPos += nk;
+        cPos += nc;
+        vPos += nk * nc;
+    }
+    if (kPos != keys.size() || cPos != kanalOrt.size() || vPos != werte.size()) { fehler = "CURV-Werte bleiben uebrig"; return false; }
+
+    bool bewegt = false;
+    for (const Spur& sp : spur) bewegt = bewegt || sp.bewegt;
+    const size_t bilder = bewegt ? static_cast<size_t>(letzte) + 1 : 1;
+    if (bewegt) for (size_t i = 0; i < bilder; ++i) aus.zeiten.push_back(static_cast<float>(i));
+
+    auto wertBei = [&](size_t s, size_t bild, float vorgabe) -> double {
+        const Spur& sp = spur[s];
+        if (!sp.da) return vorgabe;
+        if (!sp.bewegt || sp.t.empty()) return sp.fest;
+        const float t = static_cast<float>(bild);
+        const size_t j = static_cast<size_t>(std::upper_bound(sp.t.begin(), sp.t.end(), t) - sp.t.begin());
+        if (j == 0) return sp.v.front();
+        if (j >= sp.t.size()) return sp.v.back();
+        const float t0 = sp.t[j - 1], t1 = sp.t[j];
+        const double a = (t1 > t0) ? (t - t0) / (t1 - t0) : 1.0;
+        return sp.v[j - 1] + (sp.v[j] - sp.v[j - 1]) * a;
+    };
+
+    std::set<std::string> vergeben;
+    const size_t dofs = static_cast<size_t>(nRot + nVec + nFl);
+    for (size_t i = 0; i < dofs; ++i) {
+        const bool dreh = i < static_cast<size_t>(nRot), vek = !dreh && i < static_cast<size_t>(nRot + nVec);
+        std::string n = (i < namen.size() && !namen[i].empty()) ? namen[i] : "kanal" + std::to_string(i);
+        n = Eindeutig(vergeben, n);
+        vergeben.insert(n);
+        Kanal kn;
+        kn.name = n;
+        kn.art = dreh ? 'q' : (vek ? 't' : 'f');
+        kn.komponenten = dreh ? 4 : (vek ? 3 : 1);
+        const size_t s0 = (dreh || vek) ? 4 * i : static_cast<size_t>(4 * (nRot + nVec)) + (i - static_cast<size_t>(nRot + nVec));
+        const int komp = (dreh || vek) ? 3 : 1;
+        bool an = false;
+        for (int c = 0; c < komp; ++c) an = an || spur[s0 + static_cast<size_t>(c)].bewegt;
+        kn.konstant = !an;
+        // Skalierung ohne Eintrag waere 1, alles andere 0
+        const float vorgabe = EndetAuf(n, ".s") ? 1.0f : 0.0f;
+        const size_t zahl = kn.konstant ? 1 : bilder;
+        for (size_t b = 0; b < zahl; ++b) {
+            double e[3] = { 0, 0, 0 };
+            for (int c = 0; c < komp; ++c) e[c] = wertBei(s0 + static_cast<size_t>(c), b, vorgabe);
+            if (dreh) {
+                // q = qz * qy * qx (x, y, z, w) - dieselbe Lesart wie die Quaternionen der anderen Codecs
+                const double cx = std::cos(e[0] * 0.5), sx = std::sin(e[0] * 0.5);
+                const double cy = std::cos(e[1] * 0.5), sy = std::sin(e[1] * 0.5);
+                const double cz = std::cos(e[2] * 0.5), sz = std::sin(e[2] * 0.5);
+                kn.werte.push_back(static_cast<float>(cz * cy * sx - sz * sy * cx));
+                kn.werte.push_back(static_cast<float>(cz * sy * cx + sz * cy * sx));
+                kn.werte.push_back(static_cast<float>(sz * cy * cx - cz * sy * sx));
+                kn.werte.push_back(static_cast<float>(cz * cy * cx + sz * sy * sx));
+            } else {
+                for (int c = 0; c < komp; ++c) kn.werte.push_back(static_cast<float>(e[c]));
+            }
+        }
+        aus.kanaele.push_back(std::move(kn));
     }
     return true;
 }
@@ -1039,6 +1197,7 @@ bool Quelle::Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler) {
     aus.endFrame = static_cast<int32_t>(Ganz(ds.basis, "EndFrame", -1));
     aus.additiv = Ganz(ds.basis, "Additive") != 0;
     if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimmedDuration")) aus.dauer = w->gleit;
+    if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimOffset")) if (w->art == fbgd::Wert::Art::Gleit) aus.trimStart = w->gleit;
 
     // Namen: DofIds des Clips -> Rig mit der groessten Deckung -> Slotnamen
     // (0.65.2: je ChannelToDofAsset nur einmal gesucht).
@@ -1145,6 +1304,7 @@ bool Quelle::Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler) {
         return ok;
     }
     if (aus.klasse == "DctAnimationAsset") return DctLesen(ds, namen, aus, fehler);      // 0.65.0
+    if (aus.klasse == "CurveAnimationAsset") return KurveLesen(ds, namen, aus, fehler);  // 1.48.0
     fehler = aus.klasse + " (" + aus.codec + ") wird noch nicht entpackt";
     return false;
 }
@@ -1152,7 +1312,9 @@ bool Quelle::Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler) {
 namespace {
 
 const char kCacheMagic[8] = { 'F', 'B', 'C', 'L', 'I', 'P', 'S', '1' };
-const uint32_t kCacheFassung = 2;
+// 3 (1.48.0): 33 Baenke ohne Kopf/mit GD.DATA kommen dazu (58 Clips mehr).
+// 4 (1.48.0): TrimOffset/TrimmedDuration je Clip.
+const uint32_t kCacheFassung = 4;
 
 struct Schreiber {
     std::vector<uint8_t> b;
@@ -1197,6 +1359,7 @@ bool Quelle::Speichere(const std::string& utf8Pfad, int64_t kopfnummer, std::str
         w.U32(static_cast<uint32_t>(c.bank)); w.U32(static_cast<uint32_t>(c.eintrag));
         w.Str(c.name); w.Str(c.klasse); w.Str(c.codec); w.Str(c.key); w.Str(c.anzeige);
         w.U32(static_cast<uint32_t>(c.endFrame)); w.F32(c.fps); w.U32(static_cast<uint32_t>(c.controller));
+        w.F32(c.trimStart); w.F32(c.trimDauer);
     }
     w.b.insert(w.b.end(), kCacheMagic, kCacheMagic + 8);          // Endmarke: Datei vollstaendig
     return fbdatei::SchreibeAlles(utf8Pfad, w.b, fehler);
@@ -1227,6 +1390,7 @@ bool Quelle::Lade(fbgame::Spiel& spiel, const std::string& utf8Pfad, int64_t kop
         c.bank = r.U32(); c.eintrag = r.U32();
         c.name = r.Str(); c.klasse = r.Str(); c.codec = r.Str(); c.key = r.Str(); c.anzeige = r.Str();
         c.endFrame = static_cast<int32_t>(r.U32()); c.fps = r.F32(); c.controller = r.U32();
+        c.trimStart = r.F32(); c.trimDauer = r.F32();
         if (c.bank >= q.bankName_.size()) { r.ok = false; break; }
         q.clips_.push_back(std::move(c));
     }
@@ -1331,6 +1495,65 @@ bool NormiereLaufrichtung(Clip& c, double& ersetztGrad) {
         return true;
     }
     return false;
+}
+
+bool Beschneide(Clip& c, double& vorn, double& hinten) {
+    vorn = hinten = 0.0;
+    const size_t n = c.zeiten.size();
+    if (n < 2 || !(c.dauer > 0.0f)) return false;
+    const double eps = 0.01;
+    const double t0 = c.zeiten.front(), tn = c.zeiten.back();
+    const double a = std::max(t0, static_cast<double>(c.trimStart));
+    const double b = std::min(tn, static_cast<double>(c.trimStart) + static_cast<double>(c.dauer));
+    if (b - a < 0.5) return false;                         // nicht plausibel: lieber alles behalten
+    if (a - t0 < eps && tn - b < eps) return false;        // nichts abzuschneiden
+    std::vector<double> neu;
+    neu.push_back(a);
+    for (float z : c.zeiten) if (z > a + eps && z < b - eps) neu.push_back(z);
+    neu.push_back(b);
+    struct Stelle { size_t i; double u; };
+    std::vector<Stelle> st;
+    st.reserve(neu.size());
+    for (double t : neu) {
+        size_t i = static_cast<size_t>(std::upper_bound(c.zeiten.begin(), c.zeiten.end(), static_cast<float>(t)) - c.zeiten.begin());
+        i = (i == 0) ? 0 : i - 1;
+        if (i > n - 2) i = n - 2;
+        const double d = static_cast<double>(c.zeiten[i + 1]) - c.zeiten[i];
+        double u = d > 1e-9 ? (t - c.zeiten[i]) / d : 0.0;
+        u = std::min(1.0, std::max(0.0, u));
+        st.push_back({ i, u });
+    }
+    for (Kanal& k : c.kanaele) {
+        const size_t m = static_cast<size_t>(std::max(1, k.komponenten));
+        if (k.konstant || k.werte.size() != m * n) continue;   // konstant (oder nur ein Wert): bleibt
+        std::vector<float> w(m * neu.size());
+        for (size_t j = 0; j < st.size(); ++j) {
+            const float* p = &k.werte[st[j].i * m];
+            const float* q = &k.werte[(st[j].i + 1) * m];
+            const double u = st[j].u;
+            float* r = &w[j * m];
+            if (k.art == 'q' && m == 4) {
+                double dot = 0;
+                for (size_t x = 0; x < 4; ++x) dot += double(p[x]) * q[x];
+                const double s = dot < 0 ? -1.0 : 1.0;
+                double v[4], len = 0;
+                for (size_t x = 0; x < 4; ++x) { v[x] = (1 - u) * p[x] + u * s * q[x]; len += v[x] * v[x]; }
+                len = len > 1e-12 ? std::sqrt(len) : 1.0;
+                for (size_t x = 0; x < 4; ++x) r[x] = static_cast<float>(v[x] / len);
+            } else {
+                for (size_t x = 0; x < m; ++x) r[x] = static_cast<float>((1 - u) * p[x] + u * q[x]);
+            }
+        }
+        k.werte.swap(w);
+    }
+    c.zeiten.resize(neu.size());
+    for (size_t j = 0; j < neu.size(); ++j) c.zeiten[j] = static_cast<float>(neu[j] - a);
+    vorn = a - t0;
+    hinten = tn - b;
+    c.trimStart = 0.0f;
+    c.dauer = static_cast<float>(b - a);
+    c.endFrame = static_cast<int32_t>(std::ceil(b - a - 1e-3));
+    return true;
 }
 
 } // namespace fbanim

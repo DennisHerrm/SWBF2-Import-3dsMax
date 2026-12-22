@@ -83,7 +83,9 @@ std::string Klein(std::string s) {
 
 bool Ladbar(const fbanim::ClipEintrag& c) {
     // 0.65.0: VBR und DCT dazu (eigene Decoder, siehe fbanim.cpp)
-    return c.klasse == "RawAnimationAsset" || c.klasse == "FrameAnimationAsset" || c.klasse == "VbrAnimationAsset" || c.klasse == "DctAnimationAsset";
+    // 1.48.0: CURV (Maya-Kurven: Spinnendroiden, SPHA-T, Kernschiff, Zerstoerungen)
+    return c.klasse == "RawAnimationAsset" || c.klasse == "FrameAnimationAsset" || c.klasse == "VbrAnimationAsset" ||
+           c.klasse == "DctAnimationAsset" || c.klasse == "CurveAnimationAsset";
 }
 
 // win32/characters/hero/anakin/anakin_01/vur_anakin_01_bpb -> anakin
@@ -148,7 +150,17 @@ bool AmWortanfang(const std::string& text, const std::string& wort) {
 //    12-20 Grad neben Rifle_WalkFwd, 54-65 Grad neben Pistole/ohne Waffe.
 //    Standen bisher nur unter "All characters". Genaue Namen statt
 //    "crouchrunfwd" - das traefe auch Add_HM_Pistol_/Add_HM_AT_-Posen.
-struct Profil { const char* schluessel; const char* anzeige; std::vector<const char*> woerter; const char* klassenwort; };
+//
+// 1.47.0: Jetpack-Truppen (gemessen 6.12.2026). Ihre Figuren liegen unter
+// characters/hero/jumptroopers (First Order, Rebellen, Resistance),
+// jumptrooper_orig, clonejettrooper und jump_cop - die Clips heissen aber
+// A_HM_Jetpack_*, T_HM_JumpTrooper_*, A_HM_<Waffe>_Jetpack_*, A_JumpCop_*.
+// Kein Figurname traf sie: drei der vier Figuren fehlten in der Liste, der
+// Klon-Jettrooper hatte 2 Clips (Sieg, Menue). Das Profil trifft 166 der 175
+// Jetpack-Clips; draussen bleiben zu Recht 3 der Ich-Ansicht, 19 des B2 und
+// 7 von R2-D2 (deshalb nicht einfach "jetpack"). "ohne": 20 Sprachclips
+// (SW02_VO_..._AlertJumpTrooper) - Gesichter der Kameraden, die rufen.
+struct Profil { const char* schluessel; const char* anzeige; std::vector<const char*> woerter; const char* klassenwort; std::vector<const char*> ohne; };
 const std::vector<Profil>& Profile() {
     static const std::vector<Profil> p = [] {
         const std::vector<const char*> gewehrGaenge = {
@@ -164,6 +176,9 @@ const std::vector<Profil>& Profile() {
             { "#officer",    "Soldier: Officer (pistol)",     { "officer", "pistol" },                                "officer" },
             { "#specialist", "Soldier: Specialist (sniper)",  mitGewehrGaengen({ "specialist", "sniper", "rifle" }),  "specialist" },
             { "#droid",      "Droid soldier (B1/B2)",         { "droid", "b1_", "b2_" },                              "droid" },
+            { "#jetpack",    "Jetpack trooper (jump/jet troopers)",
+              { "hm_jetpack", "pistol_jetpack", "lmg_jetpack", "at_jetpack", "rifle_jetpack", "jumptrooper", "jumpcop", "jmpcop", "jettrooper" },
+              "jumptrooper", { "sw02_vo" } },
         };
     }();
     return p;
@@ -208,6 +223,7 @@ bool IchClip(const std::string& klein) {
 
 bool PasstZuFigur(const std::string& suchtext, const std::string& schluessel) {
     if (const Profil* p = ProfilFuer(schluessel)) {
+        for (const char* o : p->ohne) if (suchtext.find(o) != std::string::npos) return false;   // 1.47.0
         for (const char* w : p->woerter) {
             const std::string wort(w);
             if (wort.size() >= 5 ? suchtext.find(wort) != std::string::npos : AmWortanfang(suchtext, wort)) return true;
@@ -308,6 +324,7 @@ struct Fenster {
     std::vector<size_t> sichtbar;
     int figur = -1;                            // Index in g_daten->figuren, -1 = alle
     bool nurLadbar = true, notiz = true, gefuellt = false;
+    bool spielBereich = true;                  // 1.48.0: nur den Bereich, den das Spiel spielt (TrimOffset/TrimmedDuration)
     std::vector<Sequenz> sequenzen;
     std::vector<RigInfo> rigs;                 // Rigs in der Szene (0.48.0)
     int rigWahl = -1;                          // Index in rigs, -1 = keins markiert (alte Szenen)
@@ -553,8 +570,13 @@ void Fuelle(Fenster& f) {
 int FigurIndexFuer(const std::string& schluessel) {
     const AnimDaten* d = g_daten;
     if (schluessel.empty()) return -1;
-    for (size_t i = 0; i < d->figuren.size(); ++i) if (d->figuren[i] == schluessel) return static_cast<int>(i);
     const std::string k = Klein(schluessel);
+    // 1.47.0: Jetpack-Truppen vor dem genauen Namen - "clonejettrooper" steht
+    // sonst mit seinen 2 Namens-Clips (Sieg, Menue) in der Liste und gewinnt.
+    if (k.find("jumptrooper") != std::string::npos || k.find("jettrooper") != std::string::npos ||
+        k.find("jumpcop") != std::string::npos || k.find("jump_cop") != std::string::npos)
+        for (size_t i = 0; i < d->figuren.size(); ++i) if (d->figuren[i] == "#jetpack") return static_cast<int>(i);
+    for (size_t i = 0; i < d->figuren.size(); ++i) if (d->figuren[i] == schluessel) return static_cast<int>(i);
     // 1.43.0: Die Separatisten-Klassen (d_assault_preq, d_heavy_preq ...) sind
     // Droiden. Bisher gewann das Klassenwort ("assault") - der B1 bekam
     // Menschenclips, die Beine standen flach zur Seite, Kopf um 72 % gestreckt.
@@ -809,12 +831,18 @@ void Laden(Fenster& f) {
     const LRESULT sel = SendDlgItemMessageW(f.h, IDC_A_LISTE, LB_GETCURSEL, 0, 0);
     if (sel == LB_ERR || static_cast<size_t>(sel) >= f.sichtbar.size()) { Status(f, L"Select a clip first."); return; }
     const fbanim::ClipEintrag& ce = d->quelle.Clips()[f.sichtbar[static_cast<size_t>(sel)]];
-    if (!Ladbar(ce)) { Status(f, L"Curve clips cannot be loaded yet."); return; }
+    if (!Ladbar(ce)) { Status(f, fbdatei::Breit("This clip type cannot be loaded (" + ce.klasse + ")."), true); return; }
     fbanim::Clip clip;
     std::string fehler;
     if (!d->quelle.Entpacke(ce, clip, fehler)) { Status(f, fbdatei::Breit("Could not unpack: " + fehler), true); return; }
     Protokoll(f, "ANIM " + (ce.anzeige.empty() ? ce.name : ce.anzeige) + " (" + ce.name + ", " + ce.klasse + ", Bank " +
                      d->quelle.BankName(ce.bank) + ")");
+    double vorn = 0.0, hinten = 0.0;
+    if (f.spielBereich && fbanim::Beschneide(clip, vorn, hinten)) {   // 1.48.0
+        char z[160];
+        std::snprintf(z, sizeof z, "ANIM Spielbereich: vorn %.2f, hinten %.2f Bilder weggeschnitten (TrimOffset/TrimmedDuration)", vorn, hinten);
+        Protokoll(f, z);
+    }
     double gier = 0.0;
     if (fbanim::NormiereLaufrichtung(clip, gier))            // 1.42.0
         Protokoll(f, "ANIM Laufrichtung: AITrajectory stand konstant auf " + std::to_string(static_cast<int>(std::lround(gier))) +
@@ -849,7 +877,7 @@ void AlleLaden(Fenster& f) {
     std::vector<std::string> namen;
     std::vector<float> fps;
     clips.reserve(wahl.size());
-    size_t fehler = 0, richtung = 0;
+    size_t fehler = 0, richtung = 0, beschnitten = 0;
     SetCursor(LoadCursor(nullptr, IDC_WAIT));
     for (size_t n = 0; n < wahl.size(); ++n) {
         if (n % 8 == 0) Status(f, L"Unpacking " + std::to_wstring(n + 1) + L" of " + std::to_wstring(wahl.size()) + L" ...");
@@ -863,6 +891,8 @@ void AlleLaden(Fenster& f) {
         }
         namen.push_back(ce.anzeige.empty() ? ce.name : ce.anzeige);
         fps.push_back(ce.fps);
+        double vorn = 0.0, hinten = 0.0;                     // 1.48.0: Spielbereich
+        if (f.spielBereich && fbanim::Beschneide(c, vorn, hinten)) ++beschnitten;
         double gier = 0.0;                                   // 1.42.0: Laufrichtung
         if (fbanim::NormiereLaufrichtung(c, gier)) {
             if (richtung < 8) Protokoll(f, "ANIM Laufrichtung: " + namen.back() + " - AITrajectory " + std::to_string(static_cast<int>(std::lround(gier))) +
@@ -872,6 +902,7 @@ void AlleLaden(Fenster& f) {
         clips.push_back(std::move(c));
     }
     if (richtung > 0) Protokoll(f, "ANIM Laufrichtung: in " + std::to_string(richtung) + " Clips auf die Grundrichtung gesetzt");
+    if (beschnitten > 0) Protokoll(f, "ANIM Spielbereich: " + std::to_string(beschnitten) + " Clips auf TrimOffset/TrimmedDuration geschnitten");
     const double entpackt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     Status(f, L"Setting keys ...");
     char z[200];
@@ -950,7 +981,10 @@ void ZeichneZeile(const Fenster& f, const DRAWITEMSTRUCT& d) {
     std::string codec = c.codec;
     while (!codec.empty() && codec.back() == ' ') codec.pop_back();
     Text(dc, fbdatei::Breit(codec), s.codec, s.bilder - rand, r, DT_LEFT);
-    Text(dc, std::to_wstring(c.endFrame + 1), s.bilder, s.fps - rand, r, DT_RIGHT);
+    // 1.48.0: mit "Game range" die Bilder, die das Spiel zeigt
+    const bool trim = f.spielBereich && c.trimDauer > 0.0f && (c.trimStart > 0.01f || c.trimStart + c.trimDauer < c.endFrame - 0.01f);
+    const int bilder = trim ? static_cast<int>(std::ceil(std::min<double>(c.trimDauer, c.endFrame - c.trimStart) - 1e-3)) + 1 : c.endFrame + 1;
+    Text(dc, std::to_wstring(bilder), s.bilder, s.fps - rand, r, DT_RIGHT);
     Text(dc, std::to_wstring(c.fps > 0.5f ? static_cast<int>(c.fps + 0.5f) : 30), s.fps, s.bank - rand, r, DT_RIGHT);
     const std::string& bank = g_daten->quelle.BankName(c.bank);
     std::string bankText = bank.substr(bank.rfind('/') == std::string::npos ? 0 : bank.rfind('/') + 1);
@@ -1089,6 +1123,7 @@ INT_PTR CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_A_SEQUENZ: ZeichneAuswahlfeld(*f, *d); return TRUE;
         case IDC_A_NUR: swbf2ui::ZeichneKnopf(f->pal, f->fontNormal, *d, f->nurLadbar); return TRUE;
         case IDC_A_NOTIZ: swbf2ui::ZeichneKnopf(f->pal, f->fontNormal, *d, f->notiz); return TRUE;
+        case IDC_A_TRIM: swbf2ui::ZeichneKnopf(f->pal, f->fontNormal, *d, f->spielBereich); return TRUE;
         case IDC_A_LADEN: swbf2ui::ZeichneKnopf(f->pal, f->fontNormal, *d, true); return TRUE;
         default: swbf2ui::ZeichneKnopf(f->pal, f->fontNormal, *d, false); return TRUE;
         }
@@ -1159,6 +1194,13 @@ INT_PTR CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case IDC_A_NOTIZ:
             f->notiz = !f->notiz;
             InvalidateRect(GetDlgItem(h, IDC_A_NOTIZ), nullptr, TRUE);
+            return TRUE;
+        case IDC_A_TRIM:
+            f->spielBereich = !f->spielBereich;
+            InvalidateRect(GetDlgItem(h, IDC_A_TRIM), nullptr, TRUE);
+            InvalidateRect(GetDlgItem(h, IDC_A_LISTE), nullptr, TRUE);
+            Status(*f, f->spielBereich ? L"Game range: clips are cut to the part the game plays (TrimOffset/TrimmedDuration)."
+                                       : L"Full clip: lead-in and tail frames the game skips are loaded too.");
             return TRUE;
         case IDC_A_LISTE:
             if (HIWORD(wp) == LBN_DBLCLK) Laden(*f);

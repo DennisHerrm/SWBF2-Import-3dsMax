@@ -1297,6 +1297,7 @@ int EbxGuid(int argc, char** argv);     // 1.41.0, tools/meshprobe.cpp
 int ClipCheck(int argc, char** argv);   // 1.42.0, tools/clipcheck.cpp
 int SucheWert(int argc, char** argv);   // 1.42.0, tools/clipcheck.cpp
 int SkelettTest(int argc, char** argv); // 1.42.0, tools/clipcheck.cpp
+int HeldenCheck(int argc, char** argv); // 1.48.0, tools/heldencheck.cpp
 
 // Fahrzeugliste (0.82.0): Ordner, Art, MeshSets, Skelett, Animationssaetze -
 // die Grundlage fuer den Fahrzeugimport (Fahrzeuge haengen nicht am
@@ -1475,6 +1476,7 @@ int main(int argc, char** argv) {
             "castool --ebxdump <spielordner> <ebx-name> [--max zeilen] [--cache <datei>]   (EBX als Text)\n"
             "castool --fahrzeuge <spielordner> [--cache <datei>]   (Fahrzeuge: MeshSets, Skelett, Clips je Ordner)\n"
             "castool --bericht <spielordner> [--cache <index>] [--clipcache <datei>] [--log <datei>]   (je Figur und Fahrzeug: wie viele Clips)\n"
+            "castool --heldencheck <spielordner> [held ...] [--cache <index>] [--clipcache <datei>] [--log <datei>] [--alle]   (Heldenclips: Posen, Boden, Loops, Ketten)\n"
             "castool --fahrzeugliste <spielordner> [--cache <datei>]   (Fahrzeuge: Ordner, Art, MeshSets, Skelett, Animationssaetze)\n"
             "castool --codeclab <spielordner> [--cache <index>] [--clipcache <datei>] [--log <datei>] [--hex <datei>] [--probe n]   (Codec-Labor VBR/DCT/CURV)\n"
             "castool --figuren <spielordner> [--extrahiere <name> <ziel.fbmodel>]\n"
@@ -1547,6 +1549,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[1], "--clipcheck") == 0 && argc >= 4) return ClipCheck(argc, argv);            // 1.42.0
     if (std::strcmp(argv[1], "--suchewert") == 0 && argc >= 4) return SucheWert(argc, argv);            // 1.42.0
     if (std::strcmp(argv[1], "--skeletttest") == 0 && argc >= 4) return SkelettTest(argc, argv);        // 1.42.0
+    if (std::strcmp(argv[1], "--heldencheck") == 0 && argc >= 3) return HeldenCheck(argc, argv);        // 1.48.0
 
     // --- Index aus der Ablage, OHNE Spiel -------------------------------
     // Zum Nachsehen und fuer die Gegenprobe ohne Spieldateien: die
