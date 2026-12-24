@@ -69,6 +69,7 @@ struct AnimDaten {
     std::vector<size_t> kopien;                // je Clip: in wie vielen Baenken derselbe Key steht
     std::atomic<int> zustand{ 0 };             // 0 frei, 1 liest, 2 fertig, 3 Fehler
     std::string fehler, ablageGrund;
+    std::string rigDatei;                      // 1.49.0
     bool ausAblage = false;
     double sekunden = 0.0;
 };
@@ -270,6 +271,8 @@ void Lies(AnimDaten* d, std::wstring spielordner, std::wstring ablage) {
         std::string f2;
         d->quelle.Speichere(ablageDatei, d->spiel.Kopfnummer(), f2);
     }
+    d->rigDatei = fbdatei::Utf8(ablage + L"\\rigs.fbrigs");                // 1.49.0: gemerkte Skelettsuche
+    d->quelle.LadeRigs(d->rigDatei, d->spiel.Kopfnummer(), grund);
     const auto& clips = d->quelle.Clips();
     d->suchtext.reserve(clips.size());
     for (const fbanim::ClipEintrag& c : clips) d->suchtext.push_back(Klein(c.anzeige + "|" + c.name + "|" + d->quelle.BankName(c.bank)));
@@ -855,6 +858,12 @@ void Laden(Fenster& f) {
     Protokoll(f, fbdatei::Utf8(bericht));
 }
 
+// 1.49.0: neu ermittelte Knochennamen fuer den naechsten Start von Max merken (schreibt nur, wenn etwas dazukam).
+void MerkeRigs(AnimDaten& d) {
+    std::string fehler;
+    if (!d.rigDatei.empty()) d.quelle.SpeichereRigs(d.rigDatei, d.spiel.Kopfnummer(), fehler);   // misslingt es, wird naechstes Mal neu gesucht
+}
+
 void AlleLaden(Fenster& f) {
     AnimDaten* d = g_daten;
     if (d == nullptr || d->zustand != 2 || f.b.wendeAnFolge == nullptr) return;
@@ -877,14 +886,24 @@ void AlleLaden(Fenster& f) {
     std::vector<std::string> namen;
     std::vector<float> fps;
     clips.reserve(wahl.size());
+    std::vector<fbanim::ClipEintrag> liste;                      // 1.49.0: auf mehreren Kernen entpacken
+    liste.reserve(wahl.size());
+    for (size_t w : wahl) liste.push_back(d->quelle.Clips()[w]);
+    std::vector<fbanim::Clip> roh;
+    std::vector<char> lesbar;
+    std::vector<std::string> meldung;
     size_t fehler = 0, richtung = 0, beschnitten = 0;
     SetCursor(LoadCursor(nullptr, IDC_WAIT));
+    Status(f, L"Unpacking " + std::to_wstring(wahl.size()) + L" clips ...");
+    d->quelle.EntpackeViele(liste, roh, lesbar, meldung, [&](size_t fertig) {
+        Status(f, L"Unpacking " + std::to_wstring(fertig) + L" of " + std::to_wstring(wahl.size()) + L" ...");
+    });
+    MerkeRigs(*d);
     for (size_t n = 0; n < wahl.size(); ++n) {
-        if (n % 8 == 0) Status(f, L"Unpacking " + std::to_wstring(n + 1) + L" of " + std::to_wstring(wahl.size()) + L" ...");
-        const fbanim::ClipEintrag& ce = d->quelle.Clips()[wahl[n]];
-        fbanim::Clip c;
-        std::string f2;
-        if (!d->quelle.Entpacke(ce, c, f2)) {
+        const fbanim::ClipEintrag& ce = liste[n];
+        fbanim::Clip& c = roh[n];
+        const std::string& f2 = meldung[n];
+        if (!lesbar[n]) {
             if (fehler < 12) Protokoll(f, "ANIM nicht entpackbar: " + (ce.anzeige.empty() ? ce.name : ce.anzeige) + " (" + ce.klasse + "): " + f2);   // 0.68.0
             ++fehler;
             continue;

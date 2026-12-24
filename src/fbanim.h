@@ -24,6 +24,7 @@
 #include "fbindex.h"
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -73,6 +74,14 @@ public:
     size_t KeyZahl() const { return nachKey_.size(); }
     size_t RigZahl() const { return rigs_.size(); }
     bool Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler);
+    // 1.49.0: viele Clips auf mehreren Kernen; Reihenfolge und Werte wie Entpacke je Clip.
+    // fortschritt(fertig) kommt immer aus dem aufrufenden Faden.
+    void EntpackeViele(const std::vector<ClipEintrag>& liste, std::vector<Clip>& aus, std::vector<char>& gut, std::vector<std::string>& fehler,
+                       const std::function<void(size_t)>& fortschritt);
+    // 1.49.0: die Skelettsuche zwischen den Starten von Max merken (siehe fbanim.cpp)
+    void HoleAlleRigs();
+    bool SpeichereRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& fehler);
+    bool LadeRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& grund);
 
     // Ein beliebiger Eintrag nach seinem __key (16 Hexzeichen): Bank, Klasse,
     // Name - und als ClipEintrag, falls es eine Animation ist (0.42.0, fuer
@@ -134,7 +143,10 @@ private:
     std::map<std::string, Ort> nachKey_;
     std::vector<Ort> rigs_;
     std::vector<ClipEintrag> clips_;
-    std::map<size_t, std::pair<std::vector<uint8_t>, fbgd::Bank>> cache_;
+    using BankDaten = std::pair<std::vector<uint8_t>, fbgd::Bank>;
+    std::map<size_t, BankDaten> cache_;
+    const BankDaten* HoleBank(size_t bank);
+    bool rigsNeu_ = false;                                                   // seit dem letzten Speichern kam etwas dazu
     std::map<size_t, std::vector<long long>> rigDofs_;                       // Rig -> DofIds
     std::map<size_t, std::pair<std::vector<std::string>, std::string>> rigNamen_;  // Rig -> Slotnamen, Key
     std::map<std::string, std::pair<std::string, float>> controller_;       // Clip-Key -> (Name, FPS)
@@ -151,7 +163,9 @@ private:
     const NamenErgebnis& NamenFuer(const fbgd::Felder& basis);
     std::map<std::string, size_t> controllerZahl_;
 
-    const fbgd::Eintrag* Satz(const Ort& o, fbgd::Datensatz& ds);
+    const fbgd::Eintrag* Satz(const Ort& o, fbgd::Datensatz& ds, bool kompakt = false);
+    static bool Dekodiere(const ClipEintrag& c, const std::string& bank, const std::string& klasse, const fbgd::Datensatz& ds, const NamenErgebnis& ne,
+                          Clip& aus, std::string& fehler);
     void SlotsVon(const std::string& key, int tiefe, std::set<std::string>& gesehen, std::vector<std::string>& namen);
     const std::vector<long long>& RigDofs(size_t r);
     const std::pair<std::vector<std::string>, std::string>& RigNamen(size_t r);

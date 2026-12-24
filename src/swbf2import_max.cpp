@@ -14,6 +14,7 @@
 #include "fbdatei.h"
 #include "swbf2import_animfenster.h"
 #include "swbf2import_ablage.h"
+#include "schnelle_keys.h"
 
 #include <icolorman.h>
 #include <iskin.h>
@@ -1022,16 +1023,21 @@ int BaueSkin(Interface* ip, const fb::Model& modell, const std::vector<INode*>& 
             continue;
         }
 
+        // Erst auswerten, dann die Bones anmelden, den letzten Vertex zuerst: sonst rechnet Skin fuer alle Vertices
+        // Huellengewichte aus, die gleich ueberschrieben werden
+        const bool alt = schnellkeys::AlterWeg();
+        if (!alt) node->EvalWorldState(ip->GetTime());
         int angemeldet = 0;
         for (size_t b = 0; b < benutzt.size(); ++b) {
             if (!benutzt[b]) continue;
             imp->AddBoneEx(boneKnoten[b], FALSE);
             ++angemeldet;
         }
-        node->EvalWorldState(ip->GetTime());
+        if (alt) node->EvalWorldState(ip->GetTime());
 
         size_t gesetzt = 0, ohne = 0;
-        for (uint32_t v = 0; v < q.vertexCount; ++v) {
+        for (uint32_t z = 0; z < q.vertexCount; ++z) {
+            const uint32_t v = alt ? z : (z == 0 ? q.vertexCount - 1 : z - 1);
             Tab<INode*> bones;
             Tab<float> gewichte;
             for (int k = 0; k < einfluesse; ++k) {
@@ -1755,9 +1761,9 @@ int OeffneFigurenFenster(const std::wstring& startOrdner) {
 //   * Quat und AngAxis der API folgen der LINKE-Hand-Regel, die Oberflaeche
 //     der rechten. Deshalb nie Komponenten kopieren, sondern ueber die
 //     Matrix gehen: Quat(Matrix3) ist Max' eigene, stimmige Umrechnung.
-//   * Keyframe-Controller speichern Drehkeys RELATIV zum vorigen Key. Also
-//     nicht mit absoluten Werten ueber IKeyControl schreiben, sondern
-//     Control::SetValue(CTRL_ABSOLUTE) im Animationsmodus - Max rechnet um.
+//   * TCB-Controller speichern Drehkeys RELATIV zum vorigen Key, Linear-
+//     Controller absolut. Deshalb schreibt schnelle_keys.h die Keys der
+//     Linear-Controller am Stueck ueber IKeyControl.
 //   * Linear-Controller fuer Drehung und Position: exakte Wiedergabe der
 //     abgetasteten Spieldaten. Euler XYZ ist laut Doku nicht so glatt wie
 //     Quaternionen und kippt; TCB schwingt zwischen den Keys.
@@ -2037,29 +2043,28 @@ bool MaxWendeAn(const fbanim::Clip& c, float fps, const Ruhelagen& ruhe, unsigne
         const auto r = ruheP.find(kv.first);
         if (r == ruheP.end()) continue;
         INode* n = kv.second;
-        Control* rot = nullptr;
-        Control* pos = nullptr;
-        if (!FrischeController(ip, n, rot, pos)) continue;
+        schnellkeys::KnochenSpur ks;
+        if (!ks.Beginne(ip, n, false)) continue;
         ++bones;
         const bool wurzel = n->GetParentNode() == nullptr || n->GetParentNode()->IsRootNode();
         const Matrix3 ruheM = LageZuMatrix(r->second);
         Quat qR;
         Point3 pR;
         ZuMax(ruheM, wurzel, achsen, mass, qR, pR);
-        rot->SetValue(0, &qR, 1, CTRL_ABSOLUTE);          // Grundwert: die Ruhelage
-        pos->SetValue(0, &pR, 1, CTRL_ABSOLUTE);
+        ks.Rot(0, qR);          // Grundwert: die Ruhelage
+        ks.Pos(0, pR);
         const auto sp = ss.spuren.find(kv.first);
         if (sp == ss.spuren.end()) { ++ohneSpur; continue; }
         if (!Bewegt(sp->second) || keyZahl == 0) {
             Quat q;
             Point3 p;
             ZuMax(LokalBei(ruheM, sp->second, 0, c.additiv), wurzel, achsen, mass, q, p);
-            rot->SetValue(0, &q, 1, CTRL_ABSOLUTE);
-            pos->SetValue(0, &p, 1, CTRL_ABSOLUTE);
+            ks.Rot(0, q);
+            ks.Pos(0, p);
             continue;
         }
         ++mitKeys;
-        AnimModus modus;
+        ks.Sammle();
         Quat vorher;
         for (size_t i = 0; i < keyZahl; ++i) {
             const TimeValue t = static_cast<TimeValue>(std::lround(static_cast<double>(c.zeiten[i]) * ticksJeBild));
@@ -2071,10 +2076,11 @@ bool MaxWendeAn(const fbanim::Clip& c, float fps, const Ruhelagen& ruhe, unsigne
                 ++flips;
             }
             vorher = q;
-            rot->SetValue(t, &q, 1, CTRL_ABSOLUTE);
-            pos->SetValue(t, &p, 1, CTRL_ABSOLUTE);
+            ks.Rot(t, q);
+            ks.Pos(t, p);
             ++keys;
         }
+        ks.Schreibe(GetTicksPerFrame());
     }
     ResumeAnimate();
     const int ende = std::max(1, c.endFrame > 0 ? c.endFrame : static_cast<int>(keyZahl > 0 ? c.zeiten.back() : 1));
@@ -2296,17 +2302,16 @@ bool MaxWendeAnFolge(const std::vector<fbanim::Clip>& clips, const std::vector<s
         const auto r = ruheP.find(kv.first);
         if (r == ruheP.end()) continue;
         INode* n = kv.second;
-        Control* rot = nullptr;
-        Control* pos = nullptr;
+        schnellkeys::KnochenSpur ks;
         // Beim Anhaengen die vorhandenen Controller samt Keys behalten; nur
         // Bones ohne Keys bekommen frische Linear-Controller und die Bindepose.
         bool behalten = false;
         if (anhaengen && n->GetTMController() != nullptr) {
             Control* r0 = n->GetTMController()->GetRotationController();
             Control* p0 = n->GetTMController()->GetPositionController();
-            if (r0 != nullptr && p0 != nullptr && (r0->NumKeys() > 0 || p0->NumKeys() > 0)) { rot = r0; pos = p0; behalten = true; }
+            if (r0 != nullptr && p0 != nullptr && (r0->NumKeys() > 0 || p0->NumKeys() > 0)) { ks.Uebernimm(n, r0, p0); behalten = true; }
         }
-        if (!behalten && !FrischeController(ip, n, rot, pos)) continue;
+        if (!behalten && !ks.Beginne(ip, n, false)) continue;
         ++bones;
         const bool wurzel = n->GetParentNode() == nullptr || n->GetParentNode()->IsRootNode();
         const Matrix3 ruheM = LageZuMatrix(r->second);
@@ -2314,11 +2319,11 @@ bool MaxWendeAnFolge(const std::vector<fbanim::Clip>& clips, const std::vector<s
         Point3 pR;
         ZuMax(ruheM, wurzel, achsen, mass, qR, pR);
         if (!behalten) {
-            rot->SetValue(0, &qR, 1, CTRL_ABSOLUTE);
-            pos->SetValue(0, &pR, 1, CTRL_ABSOLUTE);
+            ks.Rot(0, qR);
+            ks.Pos(0, pR);
         }
 
-        AnimModus modus;
+        ks.Sammle();
         Quat vorher = qR;
         auto setze = [&](TimeValue t, Quat q, Point3 p) {
             if ((q.x * vorher.x + q.y * vorher.y + q.z * vorher.z + q.w * vorher.w) < 0.0f) {
@@ -2326,8 +2331,8 @@ bool MaxWendeAnFolge(const std::vector<fbanim::Clip>& clips, const std::vector<s
                 ++flips;
             }
             vorher = q;
-            rot->SetValue(t, &q, 1, CTRL_ABSOLUTE);
-            pos->SetValue(t, &p, 1, CTRL_ABSOLUTE);
+            ks.Rot(t, q);
+            ks.Pos(t, p);
             ++keys;
         };
         if (!behalten) setze(0, qR, pR);                                     // Bindepose bei Bild 0
@@ -2363,6 +2368,7 @@ bool MaxWendeAnFolge(const std::vector<fbanim::Clip>& clips, const std::vector<s
                 setze(pl.ende, q, p);
             }
         }
+        ks.Schreibe(GetTicksPerFrame());
     }
     ResumeAnimate();
     ip->SetAnimRange(Interval(0, std::max(std::max(at, altEnde), tpf)));

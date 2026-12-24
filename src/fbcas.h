@@ -101,6 +101,7 @@ private:
     std::vector<uint8_t> woerterbuch_;
     std::vector<std::pair<int, long>> zaehler_;
     void Zaehle(int art);
+    bool EntpackeParallel(const std::vector<uint8_t>& daten, std::vector<uint8_t>& aus);
 
     bool EinBlock(const std::vector<uint8_t>& daten, size_t& p,
                   std::vector<uint8_t>& aus, std::string& fehler);

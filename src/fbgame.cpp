@@ -305,6 +305,26 @@ const std::vector<uint8_t>* Spiel::SpeicherDatei(const std::string& endung) cons
     return nullptr;
 }
 
+bool Spiel::ShaAusText(const std::string& hex, Sha& aus) {
+    if (hex.size() != 40) return false;
+    for (size_t i = 0; i < 40; ++i) {
+        const char z = hex[i];
+        int v = 0;
+        if (z >= '0' && z <= '9') v = z - '0';
+        else if (z >= 'a' && z <= 'f') v = z - 'a' + 10;
+        else if (z >= 'A' && z <= 'F') v = z - 'A' + 10;
+        else return false;
+        aus[i / 2] = static_cast<uint8_t>((i & 1) ? (aus[i / 2] | v) : (v << 4));
+    }
+    return true;
+}
+
+std::string Spiel::CasPfad(const CatFund& f) const {
+    char t[32];
+    std::snprintf(t, sizeof t, "/cas_%02d.cas", f.eintrag.archiv);
+    return katalogNativ_[f.katalog] + t;
+}
+
 bool Spiel::LiesKataloge(std::string& fehler) {
     for (const Katalogangabe& kat : kataloge_) {
         if (!kat.gueltig || kat.name.empty()) continue;
@@ -316,17 +336,18 @@ bool Spiel::LiesKataloge(std::string& fehler) {
             if (!fbcas::LiesDatei(p, roh, fehler)) continue;
             fbcas::Katalog k;
             if (!fbcas::LiesKatalog(roh, k, fehler)) continue;
-            const std::string katalogNativ = nativ.substr(0, nativ.size() - 8);  // ohne "/cas.cat"
+            const uint32_t nr = static_cast<uint32_t>(katalogNativ_.size());
+            katalogNativ_.push_back(nativ.substr(0, nativ.size() - 8));          // ohne "/cas.cat"
+            catEintraege_.reserve(catEintraege_.size() + k.eintraege.size());
             for (const fbcas::CatEintrag& e : k.eintraege) {
                 if (e.logischerVersatz != 0) continue;
-                const std::string s = fbcas::Sha1Text(e.sha1);
-                if (catEintraege_.find(s) == catEintraege_.end()) {
-                    catEintraege_[s] = CatFund{ e, katalogNativ };
-                }
+                CatFund f;
+                f.eintrag = e;
+                f.katalog = nr;
+                catEintraege_.emplace(ShaAus(e.sha1), f);                        // der erste Fund bleibt
             }
             for (const fbcas::CatPatch& pp : k.patches) {
-                const std::string s = fbcas::Sha1Text(pp.sha1);
-                if (catPatches_.find(s) == catPatches_.end()) catPatches_[s] = pp;
+                catPatches_.emplace(ShaAus(pp.sha1), pp);
             }
         }
     }
@@ -352,53 +373,48 @@ bool Spiel::LiesRoh(const std::string& nativPfad, uint32_t versatz, uint32_t lae
 
 Spiel::Fundort Spiel::Finde(const std::string& sha1Hex) const {
     Fundort f;
-    const std::string s = Klein(sha1Hex);
+    Sha s;
+    if (!ShaAusText(sha1Hex, s)) return f;
     auto pit = catPatches_.find(s);
     if (pit != catPatches_.end()) {
         f.art = "patched";
-        auto b = catEintraege_.find(fbcas::Sha1Text(pit->second.basisSha1));
-        auto d = catEintraege_.find(fbcas::Sha1Text(pit->second.deltaSha1));
+        auto b = catEintraege_.find(ShaAus(pit->second.basisSha1));
+        auto d = catEintraege_.find(ShaAus(pit->second.deltaSha1));
         if (b != catEintraege_.end()) {
-            char t[32]; std::snprintf(t, sizeof t, "/cas_%02d.cas", b->second.eintrag.archiv);
-            f.basisCas = b->second.katalogNativ + t;
+            f.basisCas = CasPfad(b->second);
             f.basisVersatz = b->second.eintrag.versatz; f.basisLaenge = b->second.eintrag.laenge;
         }
         if (d != catEintraege_.end()) {
-            char t[32]; std::snprintf(t, sizeof t, "/cas_%02d.cas", d->second.eintrag.archiv);
-            f.deltaCas = d->second.katalogNativ + t;
+            f.deltaCas = CasPfad(d->second);
             f.deltaVersatz = d->second.eintrag.versatz; f.deltaLaenge = d->second.eintrag.laenge;
         }
         return f;
     }
     auto it = catEintraege_.find(s);
     if (it == catEintraege_.end()) return f;
-    char t[32]; std::snprintf(t, sizeof t, "/cas_%02d.cas", it->second.eintrag.archiv);
-    f.art = "cas"; f.cas = it->second.katalogNativ + t;
+    f.art = "cas"; f.cas = CasPfad(it->second);
     f.versatz = it->second.eintrag.versatz; f.laenge = it->second.eintrag.laenge;
     return f;
 }
 
 bool Spiel::HoleNachSha1(const std::string& sha1Hex, std::vector<uint8_t>& aus,
                          std::string& fehler) {
-    const std::string s = Klein(sha1Hex);
+    Sha s;
+    const bool gueltig = ShaAusText(sha1Hex, s);
 
     // Ein cas-Pfad aus einem Katalogeintrag: der Katalog steht im Namen,
     // die Archivnummer im Eintrag. Gesucht wird ueber alle Kataloge -
     // dieselbe SHA-1 kommt nur einmal vor.
     // Der Pfad kommt aus DEM Katalog, in dem der Eintrag steht - nicht aus
     // dem ersten, der zufaellig eine cas-Datei mit dieser Nummer hat.
-    auto pfadFuer = [&](const CatFund& f) -> std::string {
-        char t[32];
-        std::snprintf(t, sizeof t, "/cas_%02d.cas", f.eintrag.archiv);
-        return f.katalogNativ + t;
-    };
+    auto pfadFuer = [&](const CatFund& f) { return CasPfad(f); };
 
-    auto pit = catPatches_.find(s);
+    auto pit = gueltig ? catPatches_.find(s) : catPatches_.end();
     if (pit != catPatches_.end()) {
-        auto b = catEintraege_.find(fbcas::Sha1Text(pit->second.basisSha1));
-        auto d = catEintraege_.find(fbcas::Sha1Text(pit->second.deltaSha1));
+        auto b = catEintraege_.find(ShaAus(pit->second.basisSha1));
+        auto d = catEintraege_.find(ShaAus(pit->second.deltaSha1));
         if (b == catEintraege_.end() || d == catEintraege_.end()) {
-            fehler = "Patch-Basis oder Delta fehlt fuer " + s;
+            fehler = "Patch-Basis oder Delta fehlt fuer " + Klein(sha1Hex);
             return false;
         }
         std::vector<uint8_t> basis, delta;
@@ -410,8 +426,8 @@ bool Spiel::HoleNachSha1(const std::string& sha1Hex, std::vector<uint8_t>& aus,
         return leser_.EntpackeGepatcht(basis, delta, aus, fehler);
     }
 
-    auto it = catEintraege_.find(s);
-    if (it == catEintraege_.end()) { fehler = "SHA1 steht in keinem cas.cat: " + s; return false; }
+    auto it = gueltig ? catEintraege_.find(s) : catEintraege_.end();
+    if (it == catEintraege_.end()) { fehler = "SHA1 steht in keinem cas.cat: " + Klein(sha1Hex); return false; }
     std::vector<uint8_t> roh;
     if (!LiesRoh(pfadFuer(it->second), it->second.eintrag.versatz,
                  it->second.eintrag.laenge, roh, fehler)) return false;

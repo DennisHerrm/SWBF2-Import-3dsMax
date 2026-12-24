@@ -65,6 +65,25 @@ Wert LiesGrundtyp(const std::vector<uint8_t>& d, size_t p, const std::string& t,
     return w;
 }
 
+// n Zahlen eines Typs ab p (Grenzen sind geprueft) - dieselbe Umrechnung wie LiesGrundtyp, der Typ wird nur einmal bestimmt.
+void ZahlenAmStueck(const std::vector<uint8_t>& d, size_t p, size_t n, const std::string& t, bool be, Wert& w) {
+    if (t == "Float") {
+        w.gleite.resize(n);
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t bits = L32(d, p + 4 * i, be);
+            std::memcpy(&w.gleite[i], &bits, 4);
+        }
+        return;
+    }
+    w.ganze.resize(n);
+    if (t == "UInt8" || t == "Bool") { for (size_t i = 0; i < n; ++i) w.ganze[i] = d[p + i]; }
+    else if (t == "Int8") { for (size_t i = 0; i < n; ++i) w.ganze[i] = static_cast<int8_t>(d[p + i]); }
+    else {
+        const size_t g = static_cast<size_t>(Groesse(t));
+        for (size_t i = 0; i < n; ++i) w.ganze[i] = LiesGrundtyp(d, p + i * g, t, be, false).ganz;
+    }
+}
+
 std::string Hex(const std::vector<uint8_t>& d, size_t p, size_t n) {
     static const char* z = "0123456789abcdef";
     std::string s;
@@ -133,7 +152,7 @@ std::string Codec(int64_t v) {
     return c;
 }
 
-bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& e, Datensatz& aus, size_t hoechstens) {
+bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& e, Datensatz& aus, size_t hoechstens, bool kompakt) {
     aus = Datensatz();
     const auto ki = b.klassen.find(e.klassenHash);
     if (ki == b.klassen.end()) return false;
@@ -164,7 +183,9 @@ bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& 
                 const int g = Groesse(t);
                 if (w.start + static_cast<uint64_t>(w.anzahl) * static_cast<uint64_t>(g) <= d.size()) {
                     w.werteDa = true;
-                    for (size_t i = 0; i < n; ++i) {
+                    if (kompakt) {
+                        ZahlenAmStueck(d, static_cast<size_t>(w.start), n, t, be, w);
+                    } else for (size_t i = 0; i < n; ++i) {
                         w.werte.push_back(LiesGrundtyp(d, static_cast<size_t>(w.start) + i * static_cast<size_t>(g), t, be, false));
                     }
                 }

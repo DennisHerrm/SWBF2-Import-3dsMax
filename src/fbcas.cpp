@@ -6,9 +6,11 @@
 // ============================================================
 #include "fbcas.h"
 #include "fbdatei.h"
+#include "fbparallel.h"
 
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 extern "C" {
 #include "lz4.h"
@@ -152,6 +154,8 @@ void BlockLeser::SetzeWoerterbuch(std::vector<uint8_t> woerterbuch) {
 }
 
 void BlockLeser::Zaehle(int art) {
+    static std::mutex sperre;                              // 1.49.0: Baenke werden auf mehreren Kernen entpackt
+    const std::lock_guard<std::mutex> halt(sperre);
     for (auto& z : zaehler_) {
         if (z.first == art) { ++z.second; return; }
     }
@@ -262,8 +266,55 @@ bool BlockLeser::EinBlock(const std::vector<uint8_t>& daten, size_t& p,
     }
 }
 
+// 1.49.0: Grosse Stroeme (Animationsbaenke bis 317 MB) auf mehreren Kernen. Die
+// Blockkoepfe nennen beide Laengen, also stehen alle Ziele vorher fest. Passt
+// irgendetwas nicht, bleibt aus unveraendert und der Weg unten laeuft wie bisher -
+// samt seiner Fehlermeldung.
+bool BlockLeser::EntpackeParallel(const std::vector<uint8_t>& daten, std::vector<uint8_t>& aus) {
+    constexpr size_t kAbByte = 4u << 20;
+    if (daten.size() < kAbByte) return false;
+    struct Teil { size_t von, bis, ziel, laenge; };
+    std::vector<Teil> teile;
+    const size_t anfang = aus.size();
+    size_t p = 0, ziel = 0;
+    while (p < daten.size()) {
+        Leser r(daten, p);
+        const uint32_t entpackt = r.u32be() & 0x00FFFFFFu;
+        const uint16_t artRoh = r.u16le();
+        uint32_t puffer = r.u16be();
+        if (r.bad) return false;
+        const uint32_t flags = (artRoh & 0xFF00u) >> 8;
+        if (flags & 0x0Fu) puffer = ((flags & 0x0Fu) << 16) + puffer;
+        const int art = artRoh & 0x7F;
+        if (!r.brauche(puffer) || (art != 0x00 && art != 0x02 && art != 0x09 && art != 0x0F)) return false;
+        const size_t laenge = art == 0x00 ? puffer : entpackt;
+        const size_t ende = r.p + puffer;
+        teile.push_back({ p, ende, ziel, laenge });
+        ziel += laenge;
+        p = ende;
+    }
+    // Gruppen von 64 Bloecken: jeder Faden entpackt in einen eigenen Puffer und legt ihn an seine Stelle.
+    aus.resize(anfang + ziel);
+    std::atomic<bool> gut{ true };
+    const size_t gruppen = (teile.size() + 63) / 64;
+    fbparallel::Parallel(gruppen, [&](size_t g) {
+        std::vector<uint8_t> eigen;
+        std::string f;
+        const size_t erster = g * 64, letzter = std::min(teile.size(), erster + 64);
+        for (size_t k = erster; k < letzter && gut; ++k) {
+            size_t q = teile[k].von;
+            eigen.clear();
+            if (!EinBlock(daten, q, eigen, f) || q != teile[k].bis || eigen.size() != teile[k].laenge) { gut = false; return; }
+            if (!eigen.empty()) std::memcpy(aus.data() + anfang + teile[k].ziel, eigen.data(), eigen.size());
+        }
+    });
+    if (!gut) aus.resize(anfang);
+    return gut;
+}
+
 bool BlockLeser::EntpackeAlles(const std::vector<uint8_t>& daten,
                                std::vector<uint8_t>& aus, std::string& fehler) {
+    if (EntpackeParallel(daten, aus)) return true;
     size_t p = 0;
     while (p < daten.size()) {
         if (!EinBlock(daten, p, aus, fehler)) return false;

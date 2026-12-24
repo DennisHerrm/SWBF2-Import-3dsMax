@@ -44,6 +44,9 @@ struct Wert {
     bool werteDa = false;
     std::vector<Wert> werte;                                     // Grundtypen/Keys
     std::vector<std::vector<std::pair<std::string, Wert>>> saetze; // Unterstrukturen
+    // 1.49.0: mit "kompakt" gelesene Zahlenfelder stehen hier am Stueck statt als je ein Wert in werte
+    std::vector<int64_t> ganze;
+    std::vector<float> gleite;
 };
 
 using Felder = std::vector<std::pair<std::string, Wert>>;
@@ -58,8 +61,9 @@ struct Datensatz {
 };
 
 // hoechstens: wie viele Array-Elemente mitgelesen werden (0 = alle).
+// kompakt: Zahlenfelder nach Wert::ganze/gleite statt Wert::werte (Kurvendaten der Clips).
 bool LiesDatensatz(const std::vector<uint8_t>& d, const Bank& b, const Eintrag& e,
-                   Datensatz& aus, size_t hoechstens);
+                   Datensatz& aus, size_t hoechstens, bool kompakt = false);
 
 // Codec aus CodecType (Vierzeichenkuerzel, 0x52415720 = "RAW ").
 std::string Codec(int64_t codecType);

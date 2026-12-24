@@ -15,6 +15,10 @@
 // ============================================================
 #pragma once
 
+#include <array>
+#include <cstring>
+#include <unordered_map>
+
 #include "fbcas.h"
 #include "fbdb.h"
 
@@ -117,10 +121,19 @@ private:
     // jedem der 23 Kataloge, und der erste Treffer ist meist der falsche.
     struct CatFund {
         fbcas::CatEintrag eintrag;
-        std::string katalogNativ;     // z.B. "native_data/win32/installation/mp"
+        uint32_t katalog = 0;         // Stelle in katalogNativ_
     };
-    std::map<std::string, CatFund> catEintraege_;
-    std::map<std::string, fbcas::CatPatch> catPatches_;
+    // 1.49.0: die 20 Byte der SHA-1 als Schluessel einer Streutabelle. Vorher standen
+    // 1,13 Millionen Eintraege als Text in einer sortierten Liste - das Oeffnen des
+    // Spiels dauerte dadurch Sekunden.
+    using Sha = std::array<uint8_t, 20>;
+    struct ShaStreu { size_t operator()(const Sha& s) const { uint64_t v; std::memcpy(&v, s.data(), sizeof v); return static_cast<size_t>(v); } };
+    std::vector<std::string> katalogNativ_;   // z.B. "native_data/win32/installation/mp"
+    std::unordered_map<Sha, CatFund, ShaStreu> catEintraege_;
+    std::unordered_map<Sha, fbcas::CatPatch, ShaStreu> catPatches_;
+    static bool ShaAusText(const std::string& hex, Sha& aus);
+    static Sha ShaAus(const uint8_t roh[20]) { Sha s; std::memcpy(s.data(), roh, 20); return s; }
+    std::string CasPfad(const CatFund& f) const;
     std::vector<std::string> hinweise_;
     int64_t basisNummer_ = 0, kopfNummer_ = 0;
     fbcas::BlockLeser leser_;

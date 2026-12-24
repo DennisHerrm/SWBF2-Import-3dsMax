@@ -6,9 +6,12 @@
 #include <array>
 #include <cmath>
 #include "fbdatei.h"
+#include "fbparallel.h"
 
 #include <algorithm>
 #include <cstring>
+#include <exception>
+#include <functional>
 
 namespace fbanim {
 
@@ -26,13 +29,23 @@ long long Ganz(const fbgd::Felder& f, const char* n, long long vorgabe = 0) {
 
 std::vector<float> Floats(const fbgd::Felder& f, const char* n) {
     std::vector<float> v;
-    if (const fbgd::Wert* w = fbgd::Feld(f, n)) for (const fbgd::Wert& x : w->werte) v.push_back(x.gleit);
+    const fbgd::Wert* w = fbgd::Feld(f, n);
+    if (w == nullptr) return v;
+    if (!w->gleite.empty()) return w->gleite;              // kompakt gelesen (1.49.0)
+    v.assign(w->ganze.size(), 0.0f);
+    v.reserve(v.size() + w->werte.size());
+    for (const fbgd::Wert& x : w->werte) v.push_back(x.gleit);
     return v;
 }
 
 std::vector<long long> Ganze(const fbgd::Felder& f, const char* n) {
     std::vector<long long> v;
-    if (const fbgd::Wert* w = fbgd::Feld(f, n)) for (const fbgd::Wert& x : w->werte) v.push_back(x.ganz);
+    const fbgd::Wert* w = fbgd::Feld(f, n);
+    if (w == nullptr) return v;
+    if (!w->ganze.empty()) { v.assign(w->ganze.begin(), w->ganze.end()); return v; }
+    v.assign(w->gleite.size(), 0);
+    v.reserve(v.size() + w->werte.size());
+    for (const fbgd::Wert& x : w->werte) v.push_back(x.ganz);
     return v;
 }
 
@@ -47,18 +60,23 @@ std::string Eindeutig(const std::set<std::string>& da, const std::string& n) {
 
 } // namespace
 
-const fbgd::Eintrag* Quelle::Satz(const Ort& o, fbgd::Datensatz& ds) {
-    auto it = cache_.find(o.bank);
+const Quelle::BankDaten* Quelle::HoleBank(size_t bank) {
+    auto it = cache_.find(bank);
     if (it == cache_.end()) {
         if (cache_.size() > 32) cache_.clear();
         std::pair<std::vector<uint8_t>, fbgd::Bank> neu;
         std::string f;
-        if (!spiel_->HoleNachSha1(bankSha_[o.bank], neu.first, f) || !fbgd::LiesBank(neu.first, neu.second, f)) return nullptr;
-        it = cache_.emplace(o.bank, std::move(neu)).first;
+        if (!spiel_->HoleNachSha1(bankSha_[bank], neu.first, f) || !fbgd::LiesBank(neu.first, neu.second, f)) return nullptr;
+        it = cache_.emplace(bank, std::move(neu)).first;
     }
-    if (o.eintrag >= it->second.second.eintraege.size()) return nullptr;
-    const fbgd::Eintrag& e = it->second.second.eintraege[o.eintrag];
-    fbgd::LiesDatensatz(it->second.first, it->second.second, e, ds, 0);
+    return &it->second;
+}
+
+const fbgd::Eintrag* Quelle::Satz(const Ort& o, fbgd::Datensatz& ds, bool kompakt) {
+    const BankDaten* b = HoleBank(o.bank);
+    if (b == nullptr || o.eintrag >= b->second.eintraege.size()) return nullptr;
+    const fbgd::Eintrag& e = b->second.eintraege[o.eintrag];
+    fbgd::LiesDatensatz(b->first, b->second, e, ds, 0, kompakt);
     return &e;
 }
 
@@ -206,6 +224,12 @@ std::vector<uint8_t> Bytes1(const fbgd::Felder& f, const char* n) {
     std::vector<uint8_t> b;
     const fbgd::Wert* w = fbgd::Feld(f, n);
     if (w == nullptr || w->art != fbgd::Wert::Art::Feld) return b;
+    if (!w->ganze.empty()) {                               // kompakt gelesen (1.49.0)
+        b.resize(w->ganze.size());
+        for (size_t i = 0; i < b.size(); ++i) b[i] = static_cast<uint8_t>(w->ganze[i] & 0xFF);
+        return b;
+    }
+    b.assign(w->gleite.size(), 0);
     for (const fbgd::Wert& x : w->werte) b.push_back(static_cast<uint8_t>(x.ganz & 0xFF));
     return b;
 }
@@ -218,6 +242,13 @@ std::vector<uint8_t> Bytes1(const fbgd::Felder& f, const char* n) {
 // Becken springt alle 8 Bilder, 70 von 87 DCT-Clips Vaders betroffen).
 double Basis(int t, int i, double dc, double ac = 0.25) {
     if (i == 0) return dc;
+    // 1.49.0: die 64 Kosinuswerte einmal rechnen statt fuer jeden Kurvenwert neu
+    static const std::array<double, 64> tafel = [] {
+        std::array<double, 64> a{};
+        for (int x = 0; x < 8; ++x) for (int y = 0; y < 8; ++y) a[static_cast<size_t>(8 * x + y)] = std::cos(3.14159265358979323846 * (2.0 * x + 1.0) * y / 16.0);
+        return a;
+    }();
+    if (t >= 0 && t < 8 && i > 0 && i < 8) return ac * tafel[static_cast<size_t>(8 * t + i)];
     return ac * std::cos(3.14159265358979323846 * (2.0 * t + 1.0) * i / 16.0);
 }
 
@@ -272,7 +303,7 @@ bool VbrLesen(const fbgd::Datensatz& ds, const std::vector<std::string>& namen, 
                 const fbgd::Wert& w = fw.second;
                 char z[96];
                 if (w.art == fbgd::Wert::Art::Gleit) std::snprintf(z, sizeof z, "%g", static_cast<double>(w.gleit));
-                else if (w.art == fbgd::Wert::Art::Feld) std::snprintf(z, sizeof z, "[%zu]", w.werte.size());
+                else if (w.art == fbgd::Wert::Art::Feld) std::snprintf(z, sizeof z, "[%zu]", w.werte.size() + w.ganze.size() + w.gleite.size());
                 else if (w.art == fbgd::Wert::Art::Hex || w.art == fbgd::Wert::Art::Text) std::snprintf(z, sizeof z, "%s", w.text.substr(0, 40).c_str());
                 else std::snprintf(z, sizeof z, "%lld", static_cast<long long>(w.ganz));
                 felder += fw.first + "=" + z + " ";
@@ -1096,6 +1127,7 @@ const Quelle::NamenErgebnis& Quelle::NamenFuer(const fbgd::Felder& basis) {
     ne.dofs = dofIds.size();
     ne.namen.assign(dofIds.size(), std::string());
     if (!dofIds.empty()) {
+        HoleAlleRigs();                                                    // 1.49.0: alle auf einmal, jede Bank nur einmal
         const std::set<long long> gesucht(dofIds.begin(), dofIds.end());
         size_t bester = rigs_.size(), besteDeckung = 0;
         for (size_t r = 0; r < rigs_.size(); ++r) {
@@ -1147,6 +1179,7 @@ const Quelle::NamenErgebnis& Quelle::NamenFuer(const fbgd::Felder& basis) {
             }
         }
     }
+    rigsNeu_ = true;
     return namenCache_.emplace(schl, std::move(ne)).first->second;
 }
 
@@ -1185,14 +1218,89 @@ bool Quelle::FindeEintrag(const std::string& key, ClipEintrag& aus) {
     return true;
 }
 
+void Quelle::EntpackeViele(const std::vector<ClipEintrag>& liste, std::vector<Clip>& aus, std::vector<char>& gut, std::vector<std::string>& fehler,
+                           const std::function<void(size_t)>& fortschritt) {
+    const size_t zahl = liste.size();
+    aus.assign(zahl, Clip());
+    gut.assign(zahl, 0);
+    fehler.assign(zahl, std::string());
+    std::map<size_t, std::vector<size_t>> jeBank;          // jede Bank einmal lesen, egal wie die Auswahl sortiert ist
+    for (size_t i = 0; i < zahl; ++i) jeBank[liste[i].bank].push_back(i);
+    size_t fertig = 0;
+    for (const auto& kv : jeBank) {
+        for (size_t von = 0; von < kv.second.size(); von += 256) {                // begrenzt den Speicher fuer die Rohdaten
+            const size_t n = std::min<size_t>(256, kv.second.size() - von);
+            std::vector<fbgd::Datensatz> ds(n);
+            std::vector<std::string> klasse(n);
+            std::vector<char> da(n, 0);
+            const BankDaten* b = HoleBank(kv.first);
+            if (b != nullptr) fbparallel::Parallel(n, [&](size_t k) {
+                const ClipEintrag& c = liste[kv.second[von + k]];
+                if (c.eintrag >= b->second.eintraege.size()) return;
+                const fbgd::Eintrag& e = b->second.eintraege[c.eintrag];
+                fbgd::LiesDatensatz(b->first, b->second, e, ds[k], 0, true);
+                klasse[k] = e.klassenName;
+                da[k] = 1;
+            });
+            b = nullptr;                                                          // NamenFuer kann den Bankspeicher leeren
+            std::vector<const NamenErgebnis*> namen(n, nullptr);                  // Eintraege einer std::map behalten ihren Platz
+            for (size_t k = 0; k < n; ++k) if (da[k]) namen[k] = &NamenFuer(ds[k].basis);
+            fbparallel::Parallel(n, [&](size_t k) {
+                const size_t i = kv.second[von + k];
+                if (!da[k]) { fehler[i] = "Bank nicht lesbar"; return; }
+                try { gut[i] = Dekodiere(liste[i], bankName_[liste[i].bank], klasse[k], ds[k], *namen[k], aus[i], fehler[i]) ? 1 : 0; }
+                catch (const std::exception& x) { fehler[i] = x.what(); }
+            });
+            fertig += n;
+            if (fortschritt) fortschritt(fertig);
+        }
+    }
+}
+
+// ------------------------------------------------------------
+//  Skelette merken (1.49.0): Die Suche nach den Knochennamen braucht die
+//  DofIds ALLER Rigs, und die stehen ueber alle Baenke verteilt - beim ersten
+//  Laden nach jedem Start von Max kostete das Sekunden. Gemerkt wird genau,
+//  was RigDofs, RigNamen und NamenFuer ermittelt haben, gebunden an die
+//  Kopfnummer des Spiels wie die Clipliste.
+// ------------------------------------------------------------
+void Quelle::HoleAlleRigs() {
+    std::map<size_t, std::vector<size_t>> jeBank;
+    for (size_t r = 0; r < rigs_.size(); ++r) if (rigDofs_.find(r) == rigDofs_.end()) jeBank[rigs_[r].bank].push_back(r);
+    if (jeBank.empty()) return;
+    for (const auto& kv : jeBank) {                        // eine Bank nach der anderen (bis 317 MB); entpackt wird sie auf mehreren Kernen
+        const auto da = cache_.find(kv.first);
+        BankDaten neu;
+        std::string f;
+        const BankDaten* b = da != cache_.end() ? &da->second : nullptr;
+        if (b == nullptr && spiel_->HoleNachSha1(bankSha_[kv.first], neu.first, f) && fbgd::LiesBank(neu.first, neu.second, f)) b = &neu;
+        for (size_t r : kv.second) {
+            std::vector<long long> v;
+            if (b != nullptr && rigs_[r].eintrag < b->second.eintraege.size()) {
+                fbgd::Datensatz ds;
+                fbgd::LiesDatensatz(b->first, b->second, b->second.eintraege[rigs_[r].eintrag], ds, 0, true);
+                v = Ganze(ds.felder, "DofIds");
+            }
+            rigDofs_.emplace(r, std::move(v));
+        }
+    }
+    rigsNeu_ = true;
+}
+
 bool Quelle::Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler) {
     aus = Clip();
     fbgd::Datensatz ds;
-    const fbgd::Eintrag* e = Satz(Ort{ c.bank, c.eintrag }, ds);
+    const fbgd::Eintrag* e = Satz(Ort{ c.bank, c.eintrag }, ds, true);
     if (e == nullptr) { fehler = "Bank nicht lesbar"; return false; }
+    const std::string klasse = e->klassenName;              // vor NamenFuer - das kann den Bankspeicher leeren
+    return Dekodiere(c, bankName_[c.bank], klasse, ds, NamenFuer(ds.basis), aus, fehler);
+}
+
+// Nur aus dem gelesenen Datensatz und den Namen - fasst nichts Gemeinsames an und laeuft deshalb auf mehreren Kernen.
+bool Quelle::Dekodiere(const ClipEintrag& c, const std::string& bank, const std::string& klasse, const fbgd::Datensatz& ds, const NamenErgebnis& ne, Clip& aus, std::string& fehler) {
     aus.name = c.name;
-    aus.bank = bankName_[c.bank];
-    aus.klasse = e->klassenName;
+    aus.bank = bank;
+    aus.klasse = klasse;
     aus.codec = c.codec;
     aus.endFrame = static_cast<int32_t>(Ganz(ds.basis, "EndFrame", -1));
     aus.additiv = Ganz(ds.basis, "Additive") != 0;
@@ -1200,8 +1308,7 @@ bool Quelle::Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler) {
     if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimOffset")) if (w->art == fbgd::Wert::Art::Gleit) aus.trimStart = w->gleit;
 
     // Namen: DofIds des Clips -> Rig mit der groessten Deckung -> Slotnamen
-    // (0.65.2: je ChannelToDofAsset nur einmal gesucht).
-    const NamenErgebnis& ne = NamenFuer(ds.basis);
+    // (0.65.2: je ChannelToDofAsset nur einmal gesucht, siehe NamenFuer).
     aus.dofIds = ne.dofs;
     aus.rig = ne.rig;
     aus.rigTreffer = ne.rigTreffer;
@@ -1398,6 +1505,84 @@ bool Quelle::Lade(fbgame::Spiel& spiel, const std::string& utf8Pfad, int64_t kop
     for (const Ort& o : q.rigs_) if (o.bank >= q.bankName_.size()) { grund = "Clipdatei beschaedigt"; return false; }
     *this = std::move(q);
     spiel_ = &spiel;
+    return true;
+}
+
+namespace { const char kRigMagic[8] = { 'F', 'B', 'R', 'I', 'G', 'S', '0', '1' }; }
+
+bool Quelle::SpeichereRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& fehler) {
+    if (!rigsNeu_) return true;
+    if (rigDofs_.size() != rigs_.size()) { fehler = "Rigs noch nicht vollstaendig gelesen"; return false; }
+    Schreiber w;
+    w.b.insert(w.b.end(), kRigMagic, kRigMagic + 8);
+    w.U64(static_cast<uint64_t>(kopfnummer));
+    w.U32(static_cast<uint32_t>(bankName_.size()));
+    w.U32(static_cast<uint32_t>(clips_.size()));
+    w.U32(static_cast<uint32_t>(rigs_.size()));
+    for (const auto& kv : rigDofs_) {
+        w.U32(static_cast<uint32_t>(rigs_[kv.first].bank)); w.U32(static_cast<uint32_t>(rigs_[kv.first].eintrag));
+        w.U32(static_cast<uint32_t>(kv.second.size()));
+        for (long long x : kv.second) w.U64(static_cast<uint64_t>(x));
+    }
+    w.U32(static_cast<uint32_t>(rigNamen_.size()));
+    for (const auto& kv : rigNamen_) {
+        w.U32(static_cast<uint32_t>(kv.first)); w.Str(kv.second.second); w.U32(static_cast<uint32_t>(kv.second.first.size()));
+        for (const std::string& n : kv.second.first) w.Str(n);
+    }
+    w.U32(static_cast<uint32_t>(namenCache_.size()));
+    for (const auto& kv : namenCache_) {
+        const NamenErgebnis& n = kv.second;
+        w.Str(kv.first); w.Str(n.rig);
+        for (size_t z : { n.benannt, n.rigTreffer, n.dofs, n.nachbenannt, n.uneinig, n.namen.size() }) w.U32(static_cast<uint32_t>(z));
+        for (const std::string& t : n.namen) w.Str(t);
+    }
+    w.b.insert(w.b.end(), kRigMagic, kRigMagic + 8);               // Endmarke: Datei vollstaendig
+    if (!fbdatei::SchreibeAlles(utf8Pfad, w.b, fehler)) return false;
+    rigsNeu_ = false;
+    return true;
+}
+
+bool Quelle::LadeRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& grund) {
+    std::vector<uint8_t> d;
+    if (!fbdatei::LiesAlles(utf8Pfad, d, grund)) return false;
+    if (d.size() < 32 || std::memcmp(d.data(), kRigMagic, 8) != 0 || std::memcmp(d.data() + d.size() - 8, kRigMagic, 8) != 0) { grund = "keine vollstaendige Rigdatei"; return false; }
+    Leser r(d);
+    r.p = 8;
+    if (static_cast<int64_t>(r.U64()) != kopfnummer) { grund = "Spiel wurde aktualisiert (Kopfnummer anders)"; return false; }
+    if (r.U32() != bankName_.size() || r.U32() != clips_.size() || r.U32() != rigs_.size()) { grund = "Rigdatei gehoert zu einer anderen Clipliste"; return false; }
+    std::map<size_t, std::vector<long long>> dofs;
+    std::map<size_t, std::pair<std::vector<std::string>, std::string>> namen;
+    std::map<std::string, NamenErgebnis> ketten;
+    for (size_t i = 0; i < rigs_.size() && r.ok; ++i) {
+        if (r.U32() != rigs_[i].bank || r.U32() != rigs_[i].eintrag) { grund = "Rigdatei gehoert zu einer anderen Clipliste"; return false; }
+        const uint32_t n = r.U32();
+        std::vector<long long>& v = dofs[i];
+        for (uint32_t k = 0; k < n && r.ok; ++k) v.push_back(static_cast<long long>(r.U64()));
+    }
+    const uint32_t nn = r.U32();
+    for (uint32_t i = 0; i < nn && r.ok; ++i) {
+        const size_t rig = r.U32();
+        auto& z = namen[rig];
+        z.second = r.Str();
+        const uint32_t n = r.U32();
+        for (uint32_t k = 0; k < n && r.ok; ++k) z.first.push_back(r.Str());
+        if (rig >= rigs_.size()) r.ok = false;
+    }
+    const uint32_t nk = r.U32();
+    for (uint32_t i = 0; i < nk && r.ok; ++i) {
+        const std::string schl = r.Str();
+        NamenErgebnis& n = ketten[schl];
+        n.rig = r.Str();
+        n.benannt = r.U32(); n.rigTreffer = r.U32(); n.dofs = r.U32(); n.nachbenannt = r.U32(); n.uneinig = r.U32();
+        const uint32_t zahl = r.U32();
+        for (uint32_t k = 0; k < zahl && r.ok; ++k) n.namen.push_back(r.Str());
+    }
+    if (!r.ok || r.p + 8 != d.size()) { grund = "Rigdatei beschaedigt"; return false; }
+    rigDofs_ = std::move(dofs);
+    rigNamen_ = std::move(namen);
+    namenCache_ = std::move(ketten);
+    rigDofSet_.clear();
+    rigsNeu_ = false;
     return true;
 }
 
