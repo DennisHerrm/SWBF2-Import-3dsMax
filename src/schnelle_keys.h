@@ -29,6 +29,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <map>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -331,6 +332,13 @@ inline INode* NeuerKnoten(Interface* ip, Object* o) {
     return ip7 != nullptr ? ip7->CreateObjectNode(o, _T("Node")) : ip->CreateObjectNode(o);
 }
 
+// Material im Ansichtsfenster mit allen Maps zeigen (wie "Shaded Material with Maps"). Fuer eine einzelne Map
+// (ActivateTexture(map, m)) rechnet Max je Material ein Vorschaubild auf dem Prozessor aus.
+inline void ZeigeMaterial(Interface* ip, Mtl* m) {
+    m->SetMtlFlag(MTL_TEX_DISPLAY_ENABLED, TRUE);
+    ip->ActivateTexture(m, m);
+}
+
 // Die Effekte eines Ladevorgangs benutzen dieselben wenigen Bilder. Eigene Textur-Maps je Effekt laden dasselbe Bild
 // hundertfach in den Grafikspeicher (Pirate Warriors 4: 4944 Maps aus 48 Dateien). Solange ein TexturenTeilen lebt,
 // liefert Hole fuer gleiches Bild und gleiche art dieselbe Map; ohne eins (oder eigen = true) entsteht jedes Mal eine
@@ -355,10 +363,70 @@ public:
         return bt;
     }
 
+    // Gleiches Material nur einmal (schluessel: alles, was sein Aussehen bestimmt; es darf keine eigenen Keys bekommen).
+    // Das Ansichtsfenster bereitet jedes Material einzeln auf, auch das versteckter Objekte - bei allen Clips einer Figur
+    // waren das Minuten.
+    template <class F> static Mtl* Material(const std::wstring& schluessel, F baue) {
+        TexturenTeilen* a = Aktiv();
+        if (a != nullptr) {
+            const auto it = a->materialien.find(schluessel);
+            if (it != a->materialien.end()) return it->second;
+        }
+        Mtl* m = baue();
+        if (a != nullptr && m != nullptr) a->materialien[schluessel] = m;
+        return m;
+    }
+
+    // Gelesene Spieldaten (Effekt, Mesh ...) fuer die Dauer des Ladens merken; baue liefert shared_ptr<T>, leer = Fehler (wird nicht gemerkt)
+    template <class T, class F> static std::shared_ptr<T> Merke(const std::string& schluessel, F baue) {
+        TexturenTeilen* a = Aktiv();
+        if (a != nullptr) {
+            const auto it = a->daten.find(schluessel);
+            if (it != a->daten.end()) return std::static_pointer_cast<T>(it->second);
+        }
+        std::shared_ptr<T> d = baue();
+        if (a != nullptr && d) a->daten[schluessel] = d;
+        return d;
+    }
+
+    // gemerkte Daten verwerfen (die Szene hat sich geaendert)
+    static void Vergiss(const std::string& schluessel) { if (TexturenTeilen* a = Aktiv()) a->daten.erase(schluessel); }
+
 private:
     static TexturenTeilen*& Aktiv() { static TexturenTeilen* a = nullptr; return a; }
     TexturenTeilen* vorher;
     std::map<std::pair<std::wstring, int>, BitmapTex*> maps;
+    std::map<std::wstring, Mtl*> materialien;
+    std::map<std::string, std::shared_ptr<void>> daten;
+};
+
+// Um die AddBoneEx-Schleife legen. Skin misst nach JEDEM angemeldeten Knochen die Textbreite aller bisherigen Knochennamen
+// fuer die Liste in seinem Panel (SDK: samples\modifiers\bonesdef, AddBoneEx) - quadratisch, 1000 Knochen: 5 von 7 s.
+// Nur mit "Shorten Long Names" laesst es das; hier waehrend des Anmeldens an, danach wieder aus. Die Liste entsteht beim
+// Oeffnen des Panels ohnehin neu.
+class SkinAnmelden {
+public:
+    explicit SkinAnmelden(Animatable* skin) {
+        for (int i = 0; skin != nullptr && i < skin->NumParamBlocks(); ++i) {
+            IParamBlock2* pb = skin->GetParamBlock(i);
+            ParamBlockDesc2* d = pb != nullptr ? pb->GetDesc() : nullptr;
+            const int k = d != nullptr ? d->NameToIndex(_T("shortenBoneNames")) : -1;
+            if (k < 0) continue;
+            const ParamID id = d->IndextoID(k);
+            if (pb->GetInt(id) != 0) return;   // schon an: so lassen
+            pb->SetValue(id, 0, TRUE);
+            pb_ = pb;
+            id_ = id;
+            return;
+        }
+    }
+    ~SkinAnmelden() { if (pb_ != nullptr) pb_->SetValue(id_, 0, FALSE); }
+    SkinAnmelden(const SkinAnmelden&) = delete;
+    SkinAnmelden& operator=(const SkinAnmelden&) = delete;
+
+private:
+    IParamBlock2* pb_ = nullptr;
+    ParamID id_ = 0;
 };
 
 // Fortschritt hoechstens alle 100 ms zeigen (jeder Aufruf zeichnet die Leiste und arbeitet Fenstermeldungen ab);
@@ -372,6 +440,42 @@ struct Fortschritt {
         ip->ProgressUpdate(static_cast<int>(100.0 * static_cast<double>(fertig) / static_cast<double>(std::max<size_t>(1, von))), FALSE);
         return ip->GetCancel() != FALSE;
     }
+};
+
+// Leiste mit Abbruch fuer die Effekte einer Clipfolge: sie dauern laenger als die Keys, ohne Anzeige sieht Max aus wie
+// haengen geblieben. Weiter() vor jedem Clip; true = abgebrochen (was bis dahin geladen ist, bleibt)
+class EffektLeiste {
+public:
+    EffektLeiste(Interface* ip, const MCHAR* text) : ip_(ip) { ip_->ProgressStart(text, TRUE, Nichts, nullptr); }
+    ~EffektLeiste() {
+        ip_->ProgressEnd();
+        if (aus_) ip_->SetCancel(FALSE);
+    }
+    EffektLeiste(const EffektLeiste&) = delete;
+    EffektLeiste& operator=(const EffektLeiste&) = delete;
+    bool Weiter(size_t fertig, size_t von) {
+        if (!aus_ && fertig < von) aus_ = f_.Weiter(ip_, fertig, von);
+        return aus_;
+    }
+    bool Abgebrochen() const { return aus_; }
+
+private:
+    static DWORD WINAPI Nichts(LPVOID) { return 0; }
+    Interface* ip_;
+    Fortschritt f_;
+    bool aus_ = false;
+};
+
+// Keys an eine Spur anhaengen: AppendKey vergroessert die Liste jedes Mal um einen Key, hier einmal fuer alle.
+// Danach SortKeys.
+class KeyAnhang {
+public:
+    KeyAnhang(IKeyControl* ik, size_t mehr) : ik_(ik), nr_(ik->GetNumKeys()) { ik_->SetNumKeys(nr_ + static_cast<int>(mehr)); }
+    void Setze(IKey* k) { ik_->SetKey(nr_++, k); }
+
+private:
+    IKeyControl* ik_;
+    int nr_;
 };
 
 } // namespace schnellkeys

@@ -1028,10 +1028,13 @@ int BaueSkin(Interface* ip, const fb::Model& modell, const std::vector<INode*>& 
         const bool alt = schnellkeys::AlterWeg();
         if (!alt) node->EvalWorldState(ip->GetTime());
         int angemeldet = 0;
-        for (size_t b = 0; b < benutzt.size(); ++b) {
-            if (!benutzt[b]) continue;
-            imp->AddBoneEx(boneKnoten[b], FALSE);
-            ++angemeldet;
+        {
+            schnellkeys::SkinAnmelden zuegig(alt ? nullptr : mod);
+            for (size_t b = 0; b < benutzt.size(); ++b) {
+                if (!benutzt[b]) continue;
+                imp->AddBoneEx(boneKnoten[b], FALSE);
+                ++angemeldet;
+            }
         }
         if (alt) node->EvalWorldState(ip->GetTime());
 

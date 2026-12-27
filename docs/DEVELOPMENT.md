@@ -248,3 +248,6 @@ plugins:
     14 to 0.9 GB. Meshes, materials and pictures are identical.
   - The "1st person" button of the animation window works again (its control id
     was used twice).
+  - Skin: Max measures the text width of all bone names after every added bone.
+    `schnellkeys::SkinAnmelden` switches that off while the bones are registered
+    and restores the setting afterwards.
