@@ -5,6 +5,7 @@
 
 #include <cstdio>
 #include <cstring>
+#include <string_view>
 #include <functional>
 #include <tuple>
 
@@ -113,6 +114,19 @@ struct Leserzustand {
 };
 
 } // namespace
+
+bool KopfGuid(const std::vector<uint8_t>& daten, uint8_t aus[16]) {
+    // Kopf wie in Datei::Lies: Kennung und 36 Byte Zahlen, dann die GUID
+    R r(daten);
+    const uint32_t magic = r.u32();
+    if ((magic != kMagicV2 && magic != kMagicV4) || daten.size() < 56) return false;
+    std::memcpy(aus, daten.data() + 40, 16);
+    return true;
+}
+
+bool EnthaeltText(const std::vector<uint8_t>& daten, const char* name) {
+    return std::string_view(reinterpret_cast<const char*>(daten.data()), daten.size()).find(name) != std::string_view::npos;
+}
 
 bool Datei::Lies(const std::vector<uint8_t>& daten, std::string& fehler) {
     daten_ = daten;

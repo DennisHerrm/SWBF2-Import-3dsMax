@@ -24,6 +24,7 @@
 #include "fbindex.h"
 #include "fbfahrzeug.h"
 #include "fbzuordnung.h"
+#include "fbparallel.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,6 +36,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace swbf2 {
@@ -53,10 +55,11 @@ struct AnimDaten {
     // Zustandsautomat fuer ihren Heldenwert erreicht (leer = keine gefunden).
     std::map<std::string, std::set<std::string>> spielClips;
     std::map<std::string, int> heldWert;
-    // 1.24.0: Die Knochennamen JE CLIP einmal einsammeln (rund 30 s). Danach
-    // ist die Clipliste jedes Fahrzeugs eine Mengenschnittmenge und damit
-    // sofort da. Vorher rechnete jede Fahrzeugwahl neu und das Fenster stand.
-    std::vector<std::pair<size_t, std::set<std::string>>> clipBones;
+    // 1.24.0: Die Knochennamen der Clips einmal einsammeln. Danach ist die
+    // Clipliste jedes Fahrzeugs eine Mengenschnittmenge und damit sofort da.
+    // 1.49.0: je KANALLISTE statt je Clip - viele Clips teilen sich eine.
+    std::vector<std::set<std::string>> kettenBones;
+    std::vector<std::pair<size_t, size_t>> clipBones;      // (Clip, Platz in kettenBones)
     bool clipBonesDa = false;
     std::string fahrzeugNotiz;                 // wird beim naechsten Fuelle() protokolliert
     std::string szeneFigur;                    // 1.27.0: Figur/Fahrzeug aus der Szene
@@ -69,7 +72,6 @@ struct AnimDaten {
     std::vector<size_t> kopien;                // je Clip: in wie vielen Baenken derselbe Key steht
     std::atomic<int> zustand{ 0 };             // 0 frei, 1 liest, 2 fertig, 3 Fehler
     std::string fehler, ablageGrund;
-    std::string rigDatei;                      // 1.49.0
     bool ausAblage = false;
     double sekunden = 0.0;
 };
@@ -222,22 +224,33 @@ bool IchClip(const std::string& klein) {
     return false;
 }
 
-bool PasstZuFigur(const std::string& suchtext, const std::string& schluessel) {
-    if (const Profil* p = ProfilFuer(schluessel)) {
-        for (const char* o : p->ohne) if (suchtext.find(o) != std::string::npos) return false;   // 1.47.0
-        for (const char* w : p->woerter) {
-            const std::string wort(w);
-            if (wort.size() >= 5 ? suchtext.find(wort) != std::string::npos : AmWortanfang(suchtext, wort)) return true;
+// Gehoert ein Clip dem Namen nach zu dieser Figur? 1.49.0: Profil und Namensformen
+// werden einmal bestimmt, nicht fuer jeden der 82 000 Clips neu.
+class Namenssuche {
+public:
+    explicit Namenssuche(const std::string& schluessel) : schluessel_(schluessel), profil_(ProfilFuer(schluessel)) {
+        if (profil_ == nullptr) varianten_ = FigurVarianten(schluessel);
+        else for (const char* w : profil_->woerter) woerter_.push_back(w);
+    }
+    bool Passt(const std::string& suchtext) const {
+        if (profil_ != nullptr) {
+            for (const char* o : profil_->ohne) if (suchtext.find(o) != std::string::npos) return false;   // 1.47.0
+            for (const std::string& wort : woerter_)
+                if (wort.size() >= 5 ? suchtext.find(wort) != std::string::npos : AmWortanfang(suchtext, wort)) return true;
+            return false;
         }
+        // Kurze Schluessel (rey, luke, leia, yoda) nur am Wortanfang - sonst traefe
+        // "rey" auch "grey"; ab fuenf Zeichen wie bisher als Teilstring.
+        if (schluessel_.size() >= 5 ? suchtext.find(schluessel_) != std::string::npos : AmWortanfang(suchtext, schluessel_)) return true;
+        for (const std::string& w : varianten_) if (AmWortanfang(suchtext, w)) return true;
         return false;
     }
-    // Kurze Schluessel (rey, luke, leia, yoda) nur am Wortanfang - sonst traefe
-    // "rey" auch "grey"; ab fuenf Zeichen wie bisher als Teilstring.
-    if (schluessel.size() >= 5 ? suchtext.find(schluessel) != std::string::npos : AmWortanfang(suchtext, schluessel)) return true;
-    for (const std::string& w : FigurVarianten(schluessel)) if (AmWortanfang(suchtext, w)) return true;
-    return false;
-}
 
+private:
+    std::string schluessel_;
+    const Profil* profil_;
+    std::vector<std::string> varianten_, woerter_;
+};
 
 const std::set<std::string>& SpielClips(const std::string& figur);   // 1.27.0: weiter unten definiert
 
@@ -271,8 +284,7 @@ void Lies(AnimDaten* d, std::wstring spielordner, std::wstring ablage) {
         std::string f2;
         d->quelle.Speichere(ablageDatei, d->spiel.Kopfnummer(), f2);
     }
-    d->rigDatei = fbdatei::Utf8(ablage + L"\\rigs.fbrigs");                // 1.49.0: gemerkte Skelettsuche
-    d->quelle.LadeRigs(d->rigDatei, d->spiel.Kopfnummer(), grund);
+    DeleteFileW((ablage + L"\\rigs.fbrigs").c_str());                      // Zwischenspeicher vom 24.12.2026, steht jetzt im Netz der Clipdatei
     const auto& clips = d->quelle.Clips();
     d->suchtext.reserve(clips.size());
     for (const fbanim::ClipEintrag& c : clips) d->suchtext.push_back(Klein(c.anzeige + "|" + c.name + "|" + d->quelle.BankName(c.bank)));
@@ -283,20 +295,40 @@ void Lies(AnimDaten* d, std::wstring spielordner, std::wstring ablage) {
         if (k.size() >= 3) zahl.emplace(k, 0);
     }
     for (const Profil& p : Profile()) zahl.emplace(p.schluessel, 0);   // 0.66.0: Standardklassen
-    for (auto& kv : zahl) {
-        std::set<std::string> gesehen;
-        for (size_t i = 0; i < clips.size(); ++i)
-            if (Ladbar(clips[i]) && PasstZuFigur(d->suchtext[i], kv.first) &&
-                (kv.first[0] != '#' ? !IchClip(Klein(clips[i].anzeige)) : fbzuordnung::PasstZumSkelett(kv.first, Klein(clips[i].anzeige))) &&   // 1.43.0, wie in Treffer
-                gesehen.insert(clips[i].key).second) ++kv.second;
-    }
     // Derselbe Clip (gleicher Key) steht oft in vielen Baenken - die Liste zeigt
     // ihn einmal und in der Bankspalte, wie oft er vorkommt.
+    std::vector<size_t> keyNr(clips.size());                   // je Clip die Nummer seines Keys
+    std::vector<size_t> jeKey;
     {
-        std::map<std::string, size_t> jeKey;
-        for (const fbanim::ClipEintrag& c : clips) ++jeKey[c.key];
+        std::unordered_map<std::string, size_t> nummern;
+        for (size_t i = 0; i < clips.size(); ++i) {
+            keyNr[i] = nummern.emplace(clips[i].key, jeKey.size()).first->second;
+            if (keyNr[i] == jeKey.size()) jeKey.push_back(0);
+            ++jeKey[keyNr[i]];
+        }
         d->kopien.reserve(clips.size());
-        for (const fbanim::ClipEintrag& c : clips) d->kopien.push_back(jeKey[c.key]);
+        for (size_t nr : keyNr) d->kopien.push_back(jeKey[nr]);
+    }
+    // 1.49.0: Clips je Figur zaehlen, mehrere Figuren gleichzeitig (jeder Key zaehlt einmal)
+    {
+        std::vector<std::string> klein(clips.size());
+        std::vector<char> ich(clips.size());
+        for (size_t i = 0; i < clips.size(); ++i) { klein[i] = Klein(clips[i].anzeige); ich[i] = IchClip(klein[i]) ? 1 : 0; }
+        std::vector<std::pair<const std::string, size_t>*> plaetze;
+        for (auto& kv : zahl) plaetze.push_back(&kv);
+        fbparallel::Parallel(plaetze.size(), [&](size_t p) {
+            const std::string& figur = plaetze[p]->first;
+            const Namenssuche suche(figur);
+            std::vector<char> gesehen(jeKey.size(), 0);
+            size_t n = 0;
+            for (size_t i = 0; i < clips.size(); ++i) {
+                if (gesehen[keyNr[i]] || !Ladbar(clips[i]) || !suche.Passt(d->suchtext[i])) continue;
+                if (figur[0] != '#' ? ich[i] != 0 : !fbzuordnung::PasstZumSkelett(figur, klein[i])) continue;                 // 1.43.0, wie in Treffer
+                gesehen[keyNr[i]] = 1;
+                ++n;
+            }
+            plaetze[p]->second = n;
+        });
     }
     for (const auto& kv : zahl) if (kv.second > 0) { d->figuren.push_back(kv.first); d->figurZahl.push_back(kv.second); }
     // 1.21.0: Fahrzeuge in die Figurenliste. Ihre Clips traegt kein Name (die
@@ -358,34 +390,35 @@ std::vector<std::string> Suchwoerter(HWND h) {
 // Die aktuelle Auswahl: Figur, Suchwoerter (alle muessen passen), ladbar.
 // Zuordnung wie im Spiel (0.72.0): Wurzeln und Heldenwert aus den EBX der
 // Figur, dann dem Zustandsautomaten mit Helden-Filter folgen. Einmal je Figur
-// (zwischengespeichert), dauert etwa eine Sekunde.
+// (zwischengespeichert). 1.49.0: aus dem Netz, ohne die Baenke zu lesen.
 void BaueClipBones() {
     AnimDaten* d = g_daten;
     if (d->clipBonesDa) return;
-    // 1.25.0: Das dauert einmalig etwa eine halbe Minute. Ohne Sanduhr und
-    // Hinweis sieht es aus, als haenge das Fenster.
-    SetCursor(LoadCursor(nullptr, IDC_WAIT));
     d->clipBonesDa = true;
     const auto& clips = d->quelle.Clips();
     std::set<std::string> gesehen;
+    std::unordered_map<uint64_t, size_t> ketten;               // Kanalliste -> Platz in kettenBones
     d->clipBones.reserve(clips.size() / 3 + 8);
     for (size_t i = 0; i < clips.size(); ++i) {
         if (!gesehen.insert(clips[i].key).second) continue;
-        std::vector<std::string> namen;
-        std::string rig;
-        size_t benannt = 0;
-        if (!d->quelle.Kanalnamen(clips[i], namen, rig, benannt) || namen.empty()) continue;
-        std::set<std::string> bones;
-        for (const std::string& n : namen) {
-            if (n.empty()) continue;
-            std::string kurz = Klein(n);
-            const size_t p = kurz.find_last_of('.');
-            if (p != std::string::npos) kurz = kurz.substr(0, p);
-            bones.insert(kurz);
+        const auto kette = ketten.emplace(clips[i].kette, d->kettenBones.size());
+        if (kette.second) {
+            std::vector<std::string> namen;
+            std::string rig;
+            size_t benannt = 0;
+            std::set<std::string> bones;
+            if (d->quelle.Kanalnamen(clips[i], namen, rig, benannt))
+                for (const std::string& n : namen) {
+                    if (n.empty()) continue;
+                    std::string kurz = Klein(n);
+                    const size_t p = kurz.find_last_of('.');
+                    if (p != std::string::npos) kurz = kurz.substr(0, p);
+                    bones.insert(kurz);
+                }
+            d->kettenBones.push_back(std::move(bones));
         }
-        if (!bones.empty()) d->clipBones.push_back({ i, std::move(bones) });
+        if (!d->kettenBones[kette.first->second].empty()) d->clipBones.push_back({ i, kette.first->second });
     }
-    SetCursor(LoadCursor(nullptr, IDC_ARROW));
 }
 
 // 1.46.0: Liegt das Skelett im Ordner der Figur? Ein Pfadteil muss (ohne
@@ -439,11 +472,13 @@ const std::set<std::string>& SpielClips(const std::string& figur) {
             if (eigene.size() >= 4) {
                 BaueClipBones();
                 const auto tz = std::chrono::steady_clock::now();
-                for (const auto& cb : d->clipBones) {
+                std::vector<char> passt(d->kettenBones.size(), 0);
+                for (size_t k = 0; k < passt.size(); ++k) {
                     size_t drin = 0;
-                    for (const std::string& b : eigene) if (cb.second.count(b)) ++drin;
-                    if (drin * 2 >= eigene.size()) clipsGefunden.insert(d->quelle.Clips()[cb.first].key);
+                    for (const std::string& b : eigene) if (d->kettenBones[k].count(b)) ++drin;
+                    passt[k] = drin * 2 >= eigene.size() ? 1 : 0;
                 }
+                for (const auto& cb : d->clipBones) if (passt[cb.second]) clipsGefunden.insert(d->quelle.Clips()[cb.first].key);
                 d->heldWert[figur] = -1;
                 // Das Protokoll haengt am Fenster; hier merken und in Fuelle() ausgeben.
                 d->fahrzeugNotiz = "ANIM Fahrzeug " + figur + ": Skelett " + skelett + ", " + std::to_string(eigene.size()) +
@@ -476,6 +511,7 @@ std::vector<size_t> Treffer(const Fenster& f, bool nurLadbare) {
     // 1.25.0: Fahrzeuge kennen ihre Zahl jetzt - in die Auswahl nachtragen.
     if (spiel != nullptr && f.figur >= 0 && static_cast<size_t>(f.figur) < d->figurZahl.size() && d->figurZahl[static_cast<size_t>(f.figur)] == 0)
         d->figurZahl[static_cast<size_t>(f.figur)] = spiel->size();
+    const Namenssuche suche(figur);
     std::set<std::string> gesehen;                 // derselbe Clip steht in vielen Baenken: nur einmal
     const bool szeneIch = Klein(f.b.figur).find("bundle1p") != std::string::npos;   // 1.43.0
     // 1.43.0: welcher Droide steht in der Szene? B2 oder B1 - nach den Namen
@@ -491,7 +527,7 @@ std::vector<size_t> Treffer(const Fenster& f, bool nurLadbare) {
         // Figur: Name im Clip ODER vom Spiel dieser Figur zugeordnet (0.72.0);
         // zugeordnete Clips muessen zum Skelett passen (0.81.0: keine
         // Ich-Ansicht, keine Kampfdroiden-Clips bei Menschen).
-        if (!figur.empty() && !PasstZuFigur(d->suchtext[i], figur) &&
+        if (!figur.empty() && !suche.Passt(d->suchtext[i]) &&
             !(spiel != nullptr && spiel->count(clips[i].key) && fbzuordnung::PasstZumSkelett(figur, Klein(clips[i].anzeige)))) continue;
         // 1.43.0: Profile finden ihre Clips ueber Woerter wie "rifle" - die stehen
         // auch in den Clips der Kampfdroiden (B1_Rifle_...) und der Ich-Ansicht
@@ -858,12 +894,6 @@ void Laden(Fenster& f) {
     Protokoll(f, fbdatei::Utf8(bericht));
 }
 
-// 1.49.0: neu ermittelte Knochennamen fuer den naechsten Start von Max merken (schreibt nur, wenn etwas dazukam).
-void MerkeRigs(AnimDaten& d) {
-    std::string fehler;
-    if (!d.rigDatei.empty()) d.quelle.SpeichereRigs(d.rigDatei, d.spiel.Kopfnummer(), fehler);   // misslingt es, wird naechstes Mal neu gesucht
-}
-
 void AlleLaden(Fenster& f) {
     AnimDaten* d = g_daten;
     if (d == nullptr || d->zustand != 2 || f.b.wendeAnFolge == nullptr) return;
@@ -898,7 +928,6 @@ void AlleLaden(Fenster& f) {
     d->quelle.EntpackeViele(liste, roh, lesbar, meldung, [&](size_t fertig) {
         Status(f, L"Unpacking " + std::to_wstring(fertig) + L" of " + std::to_wstring(wahl.size()) + L" ...");
     });
-    MerkeRigs(*d);
     for (size_t n = 0; n < wahl.size(); ++n) {
         const fbanim::ClipEintrag& ce = liste[n];
         fbanim::Clip& c = roh[n];
@@ -1118,7 +1147,14 @@ INT_PTR CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 g_daten->zustand = 1;
                 g_daten->szeneFigur = f->b.figurSchluessel;      // 1.27.0: fuer Fahrzeuge vorrechnen
                 g_start = std::chrono::steady_clock::now();
-                std::thread(Lies, g_daten, ordner, f->b.ablage).detach();
+                std::thread([d = g_daten, ordner, ablage = f->b.ablage]() {
+                    try {
+                        Lies(d, ordner, ablage);
+                    } catch (const std::exception& x) {              // 1.49.0: z. B. kein Speicher - melden statt Max zu beenden
+                        d->fehler = x.what();
+                        d->zustand = 3;
+                    }
+                }).detach();
             }
         }
         SetTimer(h, 1, 80, nullptr);

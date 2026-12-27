@@ -3,9 +3,12 @@
 // ============================================================
 #include "fbindex.h"
 #include "fbdatei.h"
+#include "fbparallel.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <unordered_map>
 
 namespace fbindex {
 
@@ -96,12 +99,17 @@ namespace {
 std::string GuidText(const uint8_t g[16]) {
     // Dieselbe Schreibweise wie fbtools: 8-4-4-4-12, die ersten drei
     // Gruppen klein-endig.
-    char b[40];
-    std::snprintf(b, sizeof b,
-        "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-        g[3], g[2], g[1], g[0], g[5], g[4], g[7], g[6],
-        g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
-    return b;
+    // 1.49.0: von Hand statt snprintf - es sind ueber 500 000 je Aufbau.
+    static const int folge[16] = { 3, 2, 1, 0, 5, 4, 7, 6, 8, 9, 10, 11, 12, 13, 14, 15 };
+    static const char ziffer[] = "0123456789abcdef";
+    std::string s(36, '-');
+    size_t p = 0;
+    for (int i = 0; i < 16; ++i) {
+        if (i == 4 || i == 6 || i == 8 || i == 10) ++p;
+        s[p++] = ziffer[g[folge[i]] >> 4];
+        s[p++] = ziffer[g[folge[i]] & 15];
+    }
+    return s;
 }
 
 std::string Klein(std::string s) {
@@ -115,79 +123,109 @@ bool BaueIndex(fbgame::Spiel& spiel, Index& aus, std::string& fehler, Fortschrit
     std::map<uint32_t, std::string> geteilt;
     for (const std::string& n : GeteilteBundles()) geteilt[fbbundle::Fnv1(n)] = n;
 
-    if (fs != nullptr) { fs->gesamt = spiel.Bundles().size(); fs->fertig = 0; }
-    for (size_t bi = 0; bi < spiel.Bundles().size(); ++bi) {
+    // 1.49.0: Die Bundles werden in Stapeln gleichzeitig gelesen und danach in der
+    // alten Reihenfolge eingetragen (der erste Fund bestimmt weiter Groesse und SHA-1).
+    // Gesammelt wird in Hashtabellen; die sortierten Listen entstehen am Ende einmal.
+    using Tabelle = std::unordered_map<std::string, Eintrag>;
+    Tabelle ebx, res, chunks;
+    struct Gelesen { fbbundle::Bundle bu; std::string name, woher; bool gut = false; };
+    const std::vector<fbgame::ManifestBundle>& alle = spiel.Bundles();
+    const size_t kStapel = 256;
+    if (fs != nullptr) { fs->gesamt = alle.size(); fs->fertig = 0; }
+    for (size_t anfang = 0; anfang < alle.size(); anfang += kStapel) {
         if (fs != nullptr) {
             if (fs->abbrechen.load()) { fehler = "abgebrochen"; return false; }
-            fs->fertig = bi;
+            fs->fertig = anfang;
         }
-        const fbgame::ManifestBundle& mb = spiel.Bundles()[bi];
-        std::vector<uint8_t> roh;
-        if (!spiel.LiesBundleRoh(mb, roh, fehler)) continue;
-        fbbundle::Bundle bu;
-        if (!fbbundle::LiesBundle(roh, bu, fehler)) continue;
-
-        std::string name, woher;
-        auto it = geteilt.find(mb.hash);
-        if (it != geteilt.end()) { name = it->second; woher = "shared"; }
-        if (name.empty()) {
-            for (const fbbundle::EbxRef& e : bu.ebx) {
-                const std::string kand = "win32/" + e.name;
-                if (fbbundle::Fnv1(kand) == mb.hash) { name = kand; woher = "ebx"; break; }
-                const std::string klein = Klein(kand);
-                if (fbbundle::Fnv1(klein) == mb.hash) { name = klein; woher = "ebx-lower"; break; }
+        std::vector<Gelesen> stapel(std::min(kStapel, alle.size() - anfang));
+        fbparallel::Parallel(stapel.size(), [&](size_t i) {
+            const fbgame::ManifestBundle& mb = alle[anfang + i];
+            Gelesen& g = stapel[i];
+            std::vector<uint8_t> roh;
+            std::string f;
+            if (!spiel.LiesBundleRoh(mb, roh, f) || !fbbundle::LiesBundle(roh, g.bu, f)) return;
+            g.gut = true;
+            const auto it = geteilt.find(mb.hash);
+            if (it != geteilt.end()) { g.name = it->second; g.woher = "shared"; }
+            if (g.name.empty()) {
+                for (const fbbundle::EbxRef& e : g.bu.ebx) {
+                    const std::string kand = "win32/" + e.name;
+                    if (fbbundle::Fnv1(kand) == mb.hash) { g.name = kand; g.woher = "ebx"; break; }
+                    const std::string klein = Klein(kand);
+                    if (fbbundle::Fnv1(klein) == mb.hash) { g.name = klein; g.woher = "ebx-lower"; break; }
+                }
             }
-        }
-        if (name.empty()) {
-            char b[16];
-            std::snprintf(b, sizeof b, "%08x", mb.hash);
-            name = b;
-            woher = "hash";
-        }
-        aus.namensherkunft[woher] += 1;
-
-        BundleInfo bin;
-        bin.nummer = bi;
-        bin.hash = mb.hash;
-        bin.name = name;
-        bin.woher = woher;
-        bin.ebx = bu.ebx.size();
-        bin.res = bu.res.size();
-        bin.chunks = bu.chunks.size();
-        aus.bundles.push_back(bin);
-
-        for (const fbbundle::EbxRef& e : bu.ebx) {
-            Eintrag& d = aus.ebx[e.name];
-            if (d.name.empty()) {
-                d.name = e.name; d.sha1 = e.sha1; d.originalSize = e.originalSize;
+            if (g.name.empty()) {
+                char b[16];
+                std::snprintf(b, sizeof b, "%08x", mb.hash);
+                g.name = b;
+                g.woher = "hash";
             }
-            d.bundles.push_back(bi);
+        });
+        for (size_t i = 0; i < stapel.size(); ++i) {
+            const Gelesen& g = stapel[i];
+            if (!g.gut) continue;
+            aus.namensherkunft[g.woher] += 1;
+            BundleInfo bin;
+            bin.nummer = anfang + i;
+            bin.hash = alle[anfang + i].hash;
+            bin.name = g.name;
+            bin.woher = g.woher;
+            bin.ebx = g.bu.ebx.size();
+            bin.res = g.bu.res.size();
+            bin.chunks = g.bu.chunks.size();
+            aus.bundles.push_back(bin);
         }
-        for (const fbbundle::ResRef& r : bu.res) {
-            Eintrag& d = aus.res[r.name];
-            if (d.name.empty()) {
-                d.name = r.name; d.sha1 = r.sha1; d.originalSize = r.originalSize;
-                d.resType = r.resType; d.resRid = r.resRid;
-                std::memcpy(d.resMeta, r.resMeta, 16);
+        // Die drei Listen haengen nicht voneinander ab
+        fbparallel::Parallel(3, [&](size_t art) {
+            for (size_t i = 0; i < stapel.size(); ++i) {
+                if (!stapel[i].gut) continue;
+                const size_t bi = anfang + i;
+                if (art == 0) for (const fbbundle::EbxRef& e : stapel[i].bu.ebx) {
+                    Eintrag& d = ebx[e.name];
+                    if (d.name.empty()) {
+                        d.name = e.name; d.sha1 = e.sha1; d.originalSize = e.originalSize;
+                    }
+                    d.bundles.push_back(bi);
+                }
+                if (art == 1) for (const fbbundle::ResRef& r : stapel[i].bu.res) {
+                    Eintrag& d = res[r.name];
+                    if (d.name.empty()) {
+                        d.name = r.name; d.sha1 = r.sha1; d.originalSize = r.originalSize;
+                        d.resType = r.resType; d.resRid = r.resRid;
+                        std::memcpy(d.resMeta, r.resMeta, 16);
+                    }
+                    d.bundles.push_back(bi);
+                }
+                if (art == 2) for (const fbbundle::ChunkRef& c : stapel[i].bu.chunks) {
+                    const std::string id = GuidText(c.guid);
+                    Eintrag& d = chunks[id];
+                    if (d.name.empty()) {
+                        d.name = id; d.sha1 = c.sha1; d.originalSize = c.logicalSize;
+                    }
+                    d.bundles.push_back(bi);
+                }
             }
-            d.bundles.push_back(bi);
-        }
-        for (const fbbundle::ChunkRef& c : bu.chunks) {
-            const std::string id = GuidText(c.guid);
-            Eintrag& d = aus.chunks[id];
-            if (d.name.empty()) {
-                d.name = id; d.sha1 = c.sha1; d.originalSize = c.logicalSize;
-            }
-            d.bundles.push_back(bi);
-        }
+        });
     }
 
     // Chunks aus dem Manifest, die in keinem Bundle stehen.
     for (const fbgame::ManifestChunk& mc : spiel.Chunks()) {
         const std::string id = GuidText(mc.guid);
-        Eintrag& d = aus.chunks[id];
+        Eintrag& d = chunks[id];
         if (d.name.empty()) { d.name = id; }
     }
+
+    // In die sortierten Listen uebernehmen
+    fbparallel::Parallel(3, [&](size_t art) {
+        Tabelle& von = art == 0 ? ebx : art == 1 ? res : chunks;
+        std::map<std::string, Eintrag>& nach = art == 0 ? aus.ebx : art == 1 ? aus.res : aus.chunks;
+        std::vector<Tabelle::value_type*> folge;
+        folge.reserve(von.size());
+        for (auto& kv : von) folge.push_back(&kv);
+        std::sort(folge.begin(), folge.end(), [](const auto* a, const auto* b) { return a->first < b->first; });
+        for (auto* kv : folge) nach.emplace_hint(nach.end(), kv->first, std::move(kv->second));
+    });
 
     fehler.clear();
     return true;
@@ -251,8 +289,9 @@ void LiesEintrag(Aus& r, std::map<std::string, Eintrag>& ziel) {
     e.resRid = r.u64();
     r.roh(e.resMeta, 16);
     const uint32_t n = r.u32();
+    if (n <= r.n / 4) e.bundles.reserve(n);
     for (uint32_t i = 0; i < n && !r.bad; ++i) e.bundles.push_back(r.u32());
-    if (!r.bad) ziel[schluessel] = std::move(e);
+    if (!r.bad) ziel.insert_or_assign(ziel.end(), schluessel, std::move(e));      // die Datei ist sortiert: hinten anhaengen
 }
 
 } // namespace

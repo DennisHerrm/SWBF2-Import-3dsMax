@@ -86,6 +86,8 @@ set(SWBF2_CONTAINER
     src/fbebx.h src/fbebx.cpp
     src/fbgd.h src/fbgd.cpp
     src/fbgdwerte.h src/fbgdwerte.cpp
+    src/fbkennung.h src/fbkennung.cpp
+    src/fbnetz.h src/fbnetz.cpp
     src/fbanim.h src/fbanim.cpp
     src/fbgesicht.h src/fbgesicht.cpp
     src/fbzuordnung.h src/fbzuordnung.cpp

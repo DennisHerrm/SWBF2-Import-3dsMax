@@ -60,7 +60,7 @@ bool PasstZumSkelett(const std::string& figur, const std::string& clipKlein);
 // Clips (AT-TE 44, AT-RT 32), die man an den Knochennamen erkennt, nicht am
 // Namen. `eigeneBones` sind die Bones des Fahrzeugskeletts OHNE die des
 // Menschenskeletts; ein Clip gehoert dazu, wenn er mindestens die Haelfte
-// davon bedient. Dauert ueber alle Clips etwa 30 s, deshalb einmal je Fahrzeug.
+// davon bedient. Rechnet ueber alle Clips, deshalb einmal je Fahrzeug.
 std::set<std::string> ClipsFuerSkelett(fbanim::Quelle& q, const std::set<std::string>& eigeneBones, double maxSekunden);
 
 } // namespace fbzuordnung

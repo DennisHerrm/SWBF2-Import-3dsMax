@@ -145,8 +145,10 @@ bool LiesGesichtspose(fbgame::Spiel& spiel, const fbindex::Index& idx, fbanim::Q
         std::vector<uint8_t> roh;
         std::string f;
         fbebx::Datei e;
-        if (!spiel.HoleNachSha1(kv.second.sha1, roh, f) || !e.Lies(roh, f)) continue;
+        // 1.49.0: nur Dateien zerlegen, die das Feld ueberhaupt kennen, und nach dem ersten Verweis aufhoeren
+        if (!spiel.HoleNachSha1(kv.second.sha1, roh, f) || !fbebx::EnthaeltText(roh, "FacePoserLibrary") || !e.Lies(roh, f)) continue;
         for (const auto& o : e.Objekte()) if (o) SucheAntRefs(*o, guids, 0);
+        if (std::any_of(guids.begin(), guids.end(), [](const std::string& g) { return g.find_first_not_of("0-") != std::string::npos; })) break;
     }
     std::string bibKey;
     for (const std::string& g : guids) {

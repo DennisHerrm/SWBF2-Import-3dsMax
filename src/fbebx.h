@@ -95,6 +95,13 @@ private:
     std::string TextAn(uint32_t versatz) const;
 };
 
+// Nur die Datei-GUID aus dem Kopf, 16 Byte wie in der Datei (1.49.0). false = kein EBX.
+bool KopfGuid(const std::vector<uint8_t>& daten, uint8_t aus[16]);
+
+// Kommt dieser Name in den Rohdaten vor? (1.49.0) Klassen- und Feldnamen stehen als Text im Kopf:
+// fehlt der Text, hat kein Objekt der Datei so ein Feld, und das teure Zerlegen entfaellt.
+bool EnthaeltText(const std::vector<uint8_t>& daten, const char* name);
+
 // FNV-1 mit Startwert 5381 (EbxReader.HashString), vorzeichenbehaftet.
 int32_t HashText(const std::string& s);
 

@@ -1643,14 +1643,30 @@ int ImportiereDatei(const MCHAR* pfad, BOOL ohneRueckfragen, std::wstring* beric
 
     std::wstring bericht, berichtMesh, berichtSkin;
     std::vector<INode*> meshKnoten;
+    // 1.49.0: Dauer je Schritt fuers Protokoll
+    std::string zeiten;
+    auto letzte = std::chrono::steady_clock::now();
+    auto stoppe = [&](const char* was) {
+        const auto jetzt = std::chrono::steady_clock::now();
+        char z[64];
+        std::snprintf(z, sizeof z, "%s%s %.2f s", zeiten.empty() ? "" : ", ", was, std::chrono::duration<double>(jetzt - letzte).count());
+        zeiten += z;
+        letzte = jetzt;
+    };
     theHold.Begin();
     const int n = BaueSkelett(ip, modell, bericht);
+    stoppe("Skelett");
     const int nm = BaueMeshes(ip, modell, Massstab(), berichtMesh, meshKnoten);
+    stoppe("Meshes");
     if (n > 0 && nm > 0) BaueSkin(ip, modell, meshKnoten, g_boneKnoten, berichtSkin);
+    stoppe("Skin");
     if (n > 0) WendeBasisposeAn(modell, g_boneKnoten, std::wstring(pfad) + L".pose.txt");
+    stoppe("Pose");
     std::wstring berichtMat;
     if (nm > 0) BaueMaterialien(ip, std::wstring(pfad), meshKnoten, berichtMat);
+    stoppe("Materialien");
     if (n > 0 || nm > 0) SortiereInLayer(modell, g_boneKnoten, meshKnoten);
+    stoppe("Layer");
     if (n > 0 || nm > 0) {
         theHold.Accept(_T("SWBF2 Import"));
     } else {
@@ -1667,10 +1683,13 @@ int ImportiereDatei(const MCHAR* pfad, BOOL ohneRueckfragen, std::wstring* beric
     dumpM += L"_max_meshes.txt";
     const bool dumpMOk = SchreibeMeshDump(modell, Massstab(), dumpM);
     Log("Meshprobe %ls: %ls", dumpMOk ? L"geschrieben" : L"FEHLGESCHLAGEN", dumpM.c_str());
-    Log("Fertig.");
-    LogZu();
+    stoppe("Gegenproben");
 
     ip->RedrawViews(ip->GetTime());
+    stoppe("Bild");
+    Log("Zeiten in Max: %s", zeiten.c_str());
+    Log("Fertig.");
+    LogZu();
 
     std::wstring text = bericht;
     text += L"\n";

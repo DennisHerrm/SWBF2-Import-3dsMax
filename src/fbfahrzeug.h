@@ -82,6 +82,10 @@ std::string SucheSkelett(fbgame::Spiel& spiel, const fbindex::Index& idx, const 
 // Alle Fahrzeuge aus dem Index, nach Ordner sortiert.
 std::vector<Fahrzeug> Fahrzeuge(const fbindex::Index& idx);
 
+// Je Fahrzeug: wie viele Texturen in seinem Ordner liegen oder seinen Namen als
+// ganzes Wort im Pfad tragen (1.49.0, vorher im Fenster).
+std::vector<size_t> TexturenJeFahrzeug(const fbindex::Index& idx, const std::vector<Fahrzeug>& fahrzeuge);
+
 // "gameplay/vehicles/ground/at-st" -> "at-st"
 std::string FahrzeugSchluessel(const std::string& ordner);
 

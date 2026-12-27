@@ -15,7 +15,7 @@
 #define IDC_TAB3           1013   /* Other                       */
 #define IDC_TAB4           1014   /* Vehicles (0.97.0)           */
 #define IDC_TAB5           1015   /* All                         */
-#define IDC_ERSTEPERSON    1015
+#define IDC_ERSTEPERSON    1016   /* 1st person (bis 1.48.0 ebenfalls 1015: der Klick schaltete auf "All") */
 #define IDC_SUCHE_LABEL    1020
 #define IDC_SUCHE          1021
 #define IDC_ANZAHL         1022

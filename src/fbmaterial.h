@@ -32,9 +32,10 @@ namespace fbmaterial {
 // eines Teils steht nur in dessen eigenem Bundle. Gemessen an DHs Import des
 // aalstormtroopertransport: nur die 7 Materialien des ersten Teils wurden
 // gefunden ("ueber guid"), die restlichen 30 blieben ohne ("ueber NICHTS").
+// 1.49.0: `kennungDatei` = Ablage der Datei-GUIDs (fbkennung.h), leer = nicht ablegen.
 bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Modell& m,
            std::vector<fbbeipack::MeshMaterial>& aus, std::vector<std::string>& protokoll,
-           std::string& fehler);
+           std::string& fehler, const std::string& kennungDatei = std::string());
 
 // Texturen dekodieren und als PNG in `ordnerUtf8` ablegen. Schon vorhandene
 // PNG werden wiederverwendet (nur der Kopf wird gelesen).

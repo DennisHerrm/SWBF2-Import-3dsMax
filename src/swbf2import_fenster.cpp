@@ -904,47 +904,15 @@ void StarteLaden(Fenster& f) {
         e.figuren = fbauswahl::Figuren(*index);
         // 0.97.0: Fahrzeuge anhaengen - mit ihrem eigenen Skelett und ihren
         // MeshSets, damit der Import sie wie eine Figur bauen kann.
-        for (const fbfahrzeug::Fahrzeug& v : fbfahrzeug::Fahrzeuge(*index)) {
+        const std::vector<fbfahrzeug::Fahrzeug> fahrzeuge = fbfahrzeug::Fahrzeuge(*index);
+        const std::vector<size_t> texturen = fbfahrzeug::TexturenJeFahrzeug(*index, fahrzeuge);      // 1.49.0
+        for (size_t i = 0; i < fahrzeuge.size(); ++i) {
+            const fbfahrzeug::Fahrzeug& v = fahrzeuge[i];
             if (v.meshsetNamen.empty()) continue;
             fbauswahl::Figur fi;
             fi.name = "vehicle: " + v.art + "/" + v.name;
             fi.meshsets = v.meshsets;
-            // 1.03.0: Texturen des Fahrzeugordners zaehlen - im Fenster stand
-            // bei jedem Fahrzeug "0 textures".
-            {
-                // 1.19.0: Auch Texturen ausserhalb des Fahrzeugordners zaehlen -
-                // beim AT-TE stand "0 textures", obwohl er welche hat; seine
-                // Teile liegen in mehreren Ordnern. Gezaehlt wird nach dem
-                // dichten Fahrzeugnamen (at_te -> "atte").
-                const std::string o = v.ordner + "/";
-                std::string dicht;
-                for (char c : v.name) if (c != '-' && c != '_' && c != ' ') dicht += c;
-                for (const auto& t : index->res) {
-                    if (t.second.resType != 0x6BDE20BAu) continue;
-                    std::string tn = t.first;
-                    for (char& c : tn) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-                    bool drin = tn.compare(0, o.size(), o) == 0;
-                    if (!drin && dicht.size() >= 4) {
-                        // Nur ganze Wortteile vergleichen: "atte" steckt sonst
-                        // auch in "sc-atte-rgun" (t_scattergun_cs).
-                        std::vector<std::string> teile;
-                        std::string cur;
-                        for (char c : tn) {
-                            if (c == '/' || c == '_' || c == '-' || c == '.') { if (!cur.empty()) teile.push_back(cur); cur.clear(); }
-                            else cur += c;
-                        }
-                        if (!cur.empty()) teile.push_back(cur);
-                        for (size_t a2 = 0; a2 < teile.size() && !drin; ++a2) {
-                            std::string zus;
-                            for (size_t b2 = a2; b2 < teile.size() && b2 < a2 + 3 && !drin; ++b2) {
-                                zus += teile[b2];
-                                if (zus == dicht) drin = true;
-                            }
-                        }
-                    }
-                    if (drin) ++fi.texturen;
-                }
-            }
+            fi.texturen = texturen[i];
             fi.art = fbauswahl::Art::Fahrzeug;
             fi.skelett = v.skelett;
             fi.meshsetNamen = v.meshsetNamen;
@@ -1126,7 +1094,7 @@ void StarteFigur(Fenster& f) {
         phase = kTexturen;
         std::vector<fbbeipack::MeshMaterial> mm;
         std::string mf;
-        if (fbmaterial::Loese(*spiel, *index, m, mm, e.materialProtokoll, mf)) {
+        if (fbmaterial::Loese(*spiel, *index, m, mm, e.materialProtokoll, mf, ablageU + "\\kennungen.fbguid")) {
             fbmaterial::SchreibeTexturen(*spiel, *index, mm, texOrdner, e.materialProtokoll, mf);
             if (!fbbeipack::Schreibe(zielU + ".material.txt", mm, mf)) e.materialProtokoll.push_back("BEIPACK nicht geschrieben: " + mf);
         } else {

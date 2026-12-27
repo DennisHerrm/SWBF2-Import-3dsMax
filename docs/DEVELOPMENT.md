@@ -101,6 +101,9 @@ Worth knowing:
 | `src/fbgesicht.*` | Face pose of a character |
 | `src/fbgd.*`, `src/fbgdwerte.*` | GD banks (EA GenericData) holding the animations |
 | `src/fbanim.*` | Animation clips: find, name and decode RAW, FRAME, DCT, VBR, CURV |
+| `src/fbnetz.*` | The ANT asset graph in memory (links, conditions, DOF ids, slot names) |
+| `src/fbkennung.*` | The file GUIDs of all EBX files, read once and cached (EBX files refer to each other by GUID) |
+| `src/fbparallel.h` | A loop on several cores, with a memory limit |
 | `src/fbzuordnung.*` | Assigning animations to a character like the game |
 | `src/fbdump.*` | `.fbmodel` / `.fbanim` dump format (read and write) |
 | `src/swbf2import_max.cpp` | Everything that talks to the 3ds Max SDK: nodes, Skin, materials, keys |
@@ -220,3 +223,28 @@ plugins:
     (for example, the first frame of some strike clips) are in the game
     data, which the game covers by blending.
   - Tested in 3ds Max 2027.
+- Version 1.49.0 finds characters and animations much faster. All results are
+  identical to 1.48.0 (checksums over the index, the model list, all clips, all
+  bone names, 3,675 decoded clips and the clip lists of 43 figures):
+  - While the clip catalog is built, the links between the ANT assets are
+    collected into a compact graph (`src/fbnetz.*`) and stored in
+    `clips.fbclips` (cache version 5). The clip assignment and the bone names
+    used to unpack the animation banks again and again (30 to 55 seconds for
+    the first character of every session). They now use the graph and take
+    about 0.1 to 0.3 seconds.
+  - Banks, bundles and catalogs are read on several cores. A memory limit
+    keeps the peak at about 1.2 GB while the clip catalog is built.
+  - The vehicle list, texture counts and clip counts split each name once
+    instead of once per vehicle or character.
+  - Measured with a filled cache: model window 6.3 to 0.6 s, animation window
+    5.4 to 0.8 s. Without a cache: 12.4 to 2.0 s and 12.0 to 4 s.
+  - A damaged clip cache is rejected and rebuilt (tested with 520 damaged
+    files).
+  - The model import is faster too. The material search used to open every EBX
+    file of all bundles involved, on every import, just to learn its GUID. The
+    GUIDs are now read once (`src/fbkennung.*`) and cached. First import, before
+    and after: Obi-Wan 43 to 86 s, now 8 s; Anakin 39 to 76 s, now 2.5 s; Yoda
+    16 to 38 s, now 1.6 s; AT-ST 6 to 8 s, now 1.1 s. The memory peak fell from
+    14 to 0.9 GB. Meshes, materials and pictures are identical.
+  - The "1st person" button of the animation window works again (its control id
+    was used twice).

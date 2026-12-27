@@ -5,8 +5,11 @@
 
 #include "fbdatei.h"
 #include "fbebx.h"
+#include "fbkennung.h"
+#include "fbparallel.h"
 #include "fbtextur.h"
 
+#include <array>
 #include <chrono>
 #include <cstring>
 #include <cmath>
@@ -14,6 +17,8 @@
 #include <map>
 #include <set>
 #include <memory>
+#include <optional>
+#include <unordered_map>
 
 namespace fbmaterial {
 
@@ -35,9 +40,36 @@ const fbindex::BundleInfo* FindeBundle(const fbindex::Index& idx, const std::str
     return nullptr;
 }
 
-bool ImBundle(const fbindex::Eintrag& e, size_t nummer) {
-    for (size_t n : e.bundles) if (n == nummer) return true;
-    return false;
+// 1.49.0: Datei-GUID -> Name, nur fuer EBX aus den beteiligten Bundles. Was nicht
+// dabei ist, bleibt wie bisher "nicht im Bundle".
+class Namen {
+public:
+    void Dazu(const fbkennung::Guid& g, const std::string* name) { tafel_[g] = name; }
+    // nullptr = unbekannt
+    const std::string* Zu(const std::string& guidText) const {
+        fbkennung::Guid g;
+        if (!fbkennung::AusText(guidText, g)) return nullptr;
+        const auto it = tafel_.find(g);
+        return it != tafel_.end() ? it->second : nullptr;
+    }
+
+private:
+    std::unordered_map<fbkennung::Guid, const std::string*, fbkennung::GuidStreu> tafel_;
+};
+
+// Zu jedem gesuchten Namen (klein geschrieben) der erste Eintrag, der ohne
+// Gross/klein so heisst - ein Durchgang statt einem je Name.
+template <class Karte>
+std::map<std::string, const typename Karte::value_type*> ErsteGleiche(const Karte& karte, const std::set<std::string>& gesucht) {
+    std::map<std::string, const typename Karte::value_type*> aus;
+    std::set<size_t> laengen;
+    for (const std::string& g : gesucht) laengen.insert(g.size());
+    for (const auto& kv : karte) {
+        if (laengen.count(kv.first.size()) == 0) continue;
+        std::string k = Klein(kv.first);
+        if (gesucht.count(k) != 0) aus.emplace(std::move(k), &kv);              // der erste bleibt
+    }
+    return aus;
 }
 
 struct MatQuelle {
@@ -46,7 +78,7 @@ struct MatQuelle {
     std::vector<std::pair<std::string, std::string>> tex;  // Parametername -> Textur-EBX (oder "?guid")
 };
 
-void LiesTexturParameter(const fbebx::Wert* liste, const std::map<std::string, std::string>& guidName,
+void LiesTexturParameter(const fbebx::Wert* liste, const Namen& guidName,
                          std::vector<std::pair<std::string, std::string>>& aus) {
     if (liste == nullptr || liste->art != fbebx::Art::Liste) return;
     for (const auto& p : liste->liste) {
@@ -56,8 +88,8 @@ void LiesTexturParameter(const fbebx::Wert* liste, const std::map<std::string, s
         if (name == nullptr || wert == nullptr) continue;
         std::string ziel;
         if (wert->art == fbebx::Art::Import) {
-            const auto it = guidName.find(Klein(wert->text));
-            ziel = (it != guidName.end()) ? it->second : "?" + wert->text;
+            const std::string* n = guidName.Zu(wert->text);
+            ziel = (n != nullptr) ? *n : "?" + wert->text;
         }
         if (!ziel.empty()) aus.emplace_back(name->text, ziel);
     }
@@ -79,15 +111,15 @@ std::string MillisText(std::chrono::steady_clock::time_point t0) {
 
 bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Modell& m,
            std::vector<fbbeipack::MeshMaterial>& aus, std::vector<std::string>& protokoll,
-           std::string& fehler) {
+           std::string& fehler, const std::string& kennungDatei) {
     // 0.98.0: Fahrzeuge liegen in LEVEL-Bundles; ihre MeshVariationDatabase
     // steht dort ebenso wie bei Figuren, aber die Quelle kann ein Bundle sein,
     // das den Namen nur als Teilstring traegt. FindeBundle deckt beides ab.
     const fbindex::BundleInfo* b = FindeBundle(idx, m.quelle);
     if (b == nullptr) { fehler = "Bundle nicht gefunden: " + m.quelle; return false; }
 
-    // Alle EBX des Bundles lesen, GUID -> Name merken (0.99.0: dazu die Bundles
-    // aus m.weitereBundles - bei Fahrzeugen liegt jedes Teil in einem anderen).
+    // Die beteiligten Bundles (0.99.0: dazu die aus m.weitereBundles - bei
+    // Fahrzeugen liegt jedes Teil in einem anderen).
     std::set<size_t> nummern{ b->nummer };
     for (const std::string& w : m.weitereBundles) {
         const fbindex::BundleInfo* b2 = FindeBundle(idx, w);
@@ -97,45 +129,54 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
     // alle sechs Teile des Transporters kamen aus demselben Level-Bundle, die
     // MeshVariationDatabase der uebrigen fuenf steht aber woanders - nur 6 von
     // 28 Meshes bekamen Texturen. Der Index kennt zu jedem Mesh seine Bundles.
+    std::set<std::string> meshNamen, meshKlein;
+    for (const fbfigur::Mesh& me : m.meshes) if (!me.meshAsset.empty()) { meshNamen.insert(me.meshAsset); meshKlein.insert(Klein(me.meshAsset)); }
+    const auto meshRes = ErsteGleiche(idx.res, meshKlein);
+    for (const auto& kv : meshRes) nummern.insert(kv.second->second.bundles.begin(), kv.second->second.bundles.end());
+    for (const auto& kv : ErsteGleiche(idx.ebx, meshKlein)) nummern.insert(kv.second->second.bundles.begin(), kv.second->second.bundles.end());
+
+    // 1.49.0: Bis hierher wurden nun ALLE EBX dieser Bundles geoeffnet und zerlegt
+    // (Obi-Wan: 191 Bundles, 42 s, mehrere GB). Gebraucht werden davon nur die
+    // Datei-GUIDs (fbkennung, abgelegt), die EBX der eigenen Meshes und die
+    // MeshVariationDatabases. Die heissen im ganzen Spiel meshvariationdb_win32
+    // (3 610 Stueck, geprueft ueber alle 155 117 EBX).
+    const std::vector<fbkennung::Guid> guids = fbkennung::Hole(spiel, idx, kennungDatei);
+    Namen guidName;
+    std::vector<const std::pair<const std::string, fbindex::Eintrag>*> eigene, datenbanken;
     {
-        std::set<std::string> schon;
-        for (const fbfigur::Mesh& me : m.meshes) {
-            if (me.meshAsset.empty() || !schon.insert(Klein(me.meshAsset)).second) continue;
-            for (const auto& kv : idx.res) {
-                if (Klein(kv.first) != Klein(me.meshAsset)) continue;
-                for (size_t n : kv.second.bundles) nummern.insert(n);
-                break;
-            }
-            for (const auto& kv : idx.ebx) {
-                if (Klein(kv.first) != Klein(me.meshAsset)) continue;
-                for (size_t n : kv.second.bundles) nummern.insert(n);
-                break;
-            }
+        std::vector<char> beteiligt(idx.bundles.empty() ? 0 : idx.bundles.back().nummer + 1, 0);
+        for (size_t n : nummern) if (n < beteiligt.size()) beteiligt[n] = 1;
+        size_t i = 0;
+        for (const auto& kv : idx.ebx) {
+            const fbkennung::Guid& g = guids[i++];
+            if (g == fbkennung::Guid{}) continue;                                // nicht lesbar
+            bool drin = false;
+            for (size_t n : kv.second.bundles) if (n < beteiligt.size() && beteiligt[n]) { drin = true; break; }
+            if (!drin) continue;
+            guidName.Dazu(g, &kv.first);
+            if (meshNamen.count(kv.first) != 0) eigene.push_back(&kv);
+            if (Klein(Blatt(kv.first)).find("meshvariation") != std::string::npos) datenbanken.push_back(&kv);
         }
     }
-    std::map<std::string, std::unique_ptr<fbebx::Datei>> ebx;
-    std::map<std::string, std::string> guidName;
-    for (const auto& kv : idx.ebx) {
-        bool drin = false;
-        for (size_t n : nummern) if (ImBundle(kv.second, n)) { drin = true; break; }
-        if (!drin) continue;
+    auto lies = [&](const fbindex::Eintrag& e, fbebx::Datei& d) {
         std::vector<uint8_t> roh;
         std::string f;
-        auto d = std::make_unique<fbebx::Datei>();
-        if (!spiel.HoleNachSha1(kv.second.sha1, roh, f) || !d->Lies(roh, f)) continue;
-        guidName[Klein(d->DateiGuid())] = kv.first;
-        ebx[kv.first] = std::move(d);
-    }
+        return spiel.HoleNachSha1(e.sha1, roh, f) && d.Lies(roh, f);
+    };
 
     // MeshAssets: Materials in Reihenfolge, je mit Instanz-GUID.
+    std::set<std::string> gelesen;
     std::map<std::string, std::vector<MatQuelle>> asset;
-    for (const auto& kv : ebx) {
-        const auto& obj = kv.second->Objekte();
+    for (const auto* kv : eigene) {
+        fbebx::Datei d;
+        if (!lies(kv->second, d)) continue;
+        gelesen.insert(kv->first);
+        const auto& obj = d.Objekte();
         for (const auto& o : obj) {
             if (!o) continue;
             const fbebx::Wert* mats = o->Feldwert("Materials");
             if (mats == nullptr || mats->art != fbebx::Art::Liste) continue;
-            auto& ziel = asset[kv.first];
+            auto& ziel = asset[kv->first];
             for (const auto& it : mats->liste) {
                 MatQuelle q;
                 if (it && it->art == fbebx::Art::Zeiger && it->verweis >= 0 &&
@@ -151,43 +192,58 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
         }
     }
 
-    // MeshVariationDatabase: Eintraege ohne Variation (Hash 0) zuerst.
-    std::map<std::string, std::vector<MatQuelle>> mvdb;
-    for (int durchgang = 0; durchgang < 2; ++durchgang) {
-        for (const auto& kv : ebx) {
-            for (const auto& o : kv.second->Objekte()) {
-                if (!o || o->typ.find("MeshVariationDatabase") == std::string::npos) continue;
-                const fbebx::Wert* eintr = o->Feldwert("Entries");
-                if (eintr == nullptr) continue;
-                for (const auto& e : eintr->liste) {
-                    if (!e) continue;
-                    const fbebx::Wert* hash = e->Feldwert("VariationAssetNameHash");
-                    const bool grund = (hash == nullptr || hash->zahl == 0);
-                    if ((durchgang == 0) != grund) continue;
-                    const fbebx::Wert* mesh = e->Feldwert("Mesh");
-                    if (mesh == nullptr || mesh->art != fbebx::Art::Import) continue;
-                    const auto it = guidName.find(Klein(mesh->text));
-                    if (it == guidName.end() || mvdb.count(it->second)) continue;
-                    auto& ziel = mvdb[it->second];
-                    const fbebx::Wert* mats = e->Feldwert("Materials");
-                    if (mats == nullptr) continue;
-                    for (const auto& mt : mats->liste) {
-                        MatQuelle q;
-                        if (mt) {
-                            const fbebx::Wert* mat = mt->Feldwert("Material");
-                            if (mat != nullptr && mat->art == fbebx::Art::Import) q.instanz = Klein(mat->typ);
-                            LiesTexturParameter(mt->Feldwert("TextureParameters"), guidName, q.tex);
-                            if (const fbebx::Wert* sg = mt->Feldwert("SurfaceShaderGuid")) {
-                                const auto is = guidName.find(Klein(sg->text));
-                                if (is != guidName.end()) q.shader = is->second;
-                            }
+    // MeshVariationDatabase: Eintraege ohne Variation (Hash 0) zuerst. Je Datei
+    // gleichzeitig gelesen, zusammengefuegt in der Reihenfolge der Namen; der
+    // erste Eintrag zu einem Mesh gilt.
+    using Fund = std::pair<std::string, std::vector<MatQuelle>>;                // Mesh -> Materialien
+    std::vector<std::array<std::vector<Fund>, 2>> funde(datenbanken.size());
+    fbparallel::Parallel(datenbanken.size(), [&](size_t nr) {
+        fbebx::Datei d;
+        if (!lies(datenbanken[nr]->second, d)) return;
+        for (const auto& o : d.Objekte()) {
+            if (!o || o->typ.find("MeshVariationDatabase") == std::string::npos) continue;
+            const fbebx::Wert* eintr = o->Feldwert("Entries");
+            if (eintr == nullptr) continue;
+            for (const auto& e : eintr->liste) {
+                if (!e) continue;
+                const fbebx::Wert* mesh = e->Feldwert("Mesh");
+                if (mesh == nullptr || mesh->art != fbebx::Art::Import) continue;
+                const std::string* name = guidName.Zu(mesh->text);
+                if (name == nullptr || meshNamen.count(*name) == 0) continue;    // gehoert nicht zu diesem Modell
+                const fbebx::Wert* hash = e->Feldwert("VariationAssetNameHash");
+                const bool grund = (hash == nullptr || hash->zahl == 0);
+                funde[nr][grund ? 0 : 1].push_back(Fund(*name, {}));
+                std::vector<MatQuelle>& ziel = funde[nr][grund ? 0 : 1].back().second;
+                const fbebx::Wert* mats = e->Feldwert("Materials");
+                if (mats == nullptr) continue;
+                for (const auto& mt : mats->liste) {
+                    MatQuelle q;
+                    if (mt) {
+                        const fbebx::Wert* mat = mt->Feldwert("Material");
+                        if (mat != nullptr && mat->art == fbebx::Art::Import) q.instanz = Klein(mat->typ);
+                        LiesTexturParameter(mt->Feldwert("TextureParameters"), guidName, q.tex);
+                        if (const fbebx::Wert* sg = mt->Feldwert("SurfaceShaderGuid")) {
+                            const std::string* is = guidName.Zu(sg->text);
+                            if (is != nullptr) q.shader = *is;
                         }
-                        ziel.push_back(q);
                     }
+                    ziel.push_back(q);
                 }
             }
         }
-    }
+    });
+    std::map<std::string, std::vector<MatQuelle>> mvdb;
+    for (size_t durchgang = 0; durchgang < 2; ++durchgang)
+        for (auto& jeDatei : funde)
+            for (Fund& f : jeDatei[durchgang]) mvdb.emplace(std::move(f.first), std::move(f.second));
+
+    // Alle Texturnamen klein geschrieben, erst wenn eine Namenssuche sie braucht
+    std::vector<std::pair<std::string, const std::string*>> texturNamen;
+    auto texturen = [&]() -> const std::vector<std::pair<std::string, const std::string*>>& {
+        if (texturNamen.empty())
+            for (const auto& t : idx.res) if (t.second.resType == 0x6BDE20BAu) texturNamen.push_back({ Klein(t.first), &t.first });
+        return texturNamen;
+    };
 
     // Je Mesh zuordnen.
     aus.assign(m.meshes.size(), fbbeipack::MeshMaterial());
@@ -208,15 +264,10 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
         // MVDB-Eintrag? Bisher stand nur "ueber NICHTS".
         std::string warum;
         if (ia == asset.end() && im == mvdb.end()) {
-            const bool ebxDa = ebx.count(me.meshAsset) != 0;
-            bool imIndex = false;
-            size_t bundleZahl = 0;
-            for (const auto& kv : idx.res) {
-                if (Klein(kv.first) != Klein(me.meshAsset)) continue;
-                imIndex = true;
-                bundleZahl = kv.second.bundles.size();
-                break;
-            }
+            const bool ebxDa = gelesen.count(me.meshAsset) != 0;
+            const auto mr = meshRes.find(Klein(me.meshAsset));
+            const bool imIndex = mr != meshRes.end();
+            const size_t bundleZahl = imIndex ? mr->second->second.bundles.size() : 0;
             warum = std::string(" [EBX gelesen: ") + (ebxDa ? "ja" : "nein") + ", im Index: " + (imIndex ? "ja" : "nein") +
                     ", Bundles des Meshes: " + std::to_string(bundleZahl) + "]";
         }
@@ -256,9 +307,8 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
             if (wort.size() > 4 && wort.back() == 's') wort.pop_back();                       // eyes -> eye
             std::string farbeName, normalName;
             int farbeGuete = -1, normalGuete = -1;
-            for (const auto& t2 : idx.res) {
-                if (t2.second.resType != 0x6BDE20BAu) continue;
-                const std::string tn = Klein(t2.first);
+            for (const auto& t2 : texturen()) {
+                const std::string& tn = t2.first;
                 const bool imOrdner = !ordner.empty() && ordner.compare(0, 8, "shaders/") != 0 && tn.compare(0, ordner.size(), ordner) == 0;
                 const bool perWort = wort.size() >= 3 && tn.compare(0, 24, "characters/heads/_shared") == 0 &&
                                      tn.find(wort, tn.find_last_of('/')) != std::string::npos;
@@ -269,8 +319,8 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
                 int gf = -1, gn = -1;
                 if (bl.find("_da") != std::string::npos || hat("_d") || hat("_c") || hat("_cs")) gf = bonus;
                 if (hat("_n") || hat("_nrs") || hat("_nm")) gn = bonus;
-                if (gf > farbeGuete) { farbeGuete = gf; farbeName = t2.first; }
-                if (gn > normalGuete) { normalGuete = gn; normalName = t2.first; }
+                if (gf > farbeGuete) { farbeGuete = gf; farbeName = *t2.second; }
+                if (gn > normalGuete) { normalGuete = gn; normalName = *t2.second; }
             }
             if (!farbeName.empty()) shaderQuelle.tex.emplace_back("BaseColor", farbeName);
             if (!normalName.empty()) shaderQuelle.tex.emplace_back("Normal", normalName);
@@ -292,9 +342,8 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
                 if (p2 != std::string::npos && p2 + 10 < mn.size() && mn[p2 + 10] >= '1' && mn[p2 + 10] <= '9')
                     satz = std::string("_0") + mn[p2 + 10] + "_";
             }
-            for (const auto& t : idx.res) {
-                if (t.second.resType != 0x6BDE20BAu) continue;
-                const std::string tn = Klein(t.first);
+            for (const auto& t : texturen()) {
+                const std::string& tn = t.first;
                 if (tn.compare(0, ordner.size(), ordner) != 0 || tn.find('/', ordner.size()) != std::string::npos) continue;
                 auto endet = [&](const char* x) { const size_t l = std::strlen(x); return tn.size() >= l && tn.compare(tn.size() - l, l, x) == 0; };
                 // Fahrzeugtexturen heissen ..._cs (Farbe) und ..._nma (Normalen) -
@@ -304,20 +353,19 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
                 // "textureset1/2/3". Ohne diese Zuordnung bekam jedes Teil den
                 // ersten Satz - das Schiff sah falsch aus, obwohl Texturen da waren.
                 if (!satz.empty() && tn.find(satz) == std::string::npos) continue;
-                if (endet("_cs") || endet("_c")) ordnerQuelle.tex.emplace_back("BaseColor", t.first);
-                else if (endet("_nma") || endet("_nam") || endet("_nm") || endet("_n")) ordnerQuelle.tex.emplace_back("Normal", t.first);
+                if (endet("_cs") || endet("_c")) ordnerQuelle.tex.emplace_back("BaseColor", *t.second);
+                else if (endet("_nma") || endet("_nam") || endet("_nm") || endet("_n")) ordnerQuelle.tex.emplace_back("Normal", *t.second);
             }
             if (!ordnerQuelle.tex.empty()) { treffer = &ordnerQuelle; r.weg = "ordner"; }
         }
         if (treffer == nullptr && Klein(me.meshAsset).compare(0, 19, "gameplay/equipment/") == 0) {
             const std::string ordner = Klein(me.meshAsset.substr(0, me.meshAsset.find_last_of('/') + 1));
-            for (const auto& t : idx.res) {
-                if (t.second.resType != 0x6BDE20BAu) continue;
-                const std::string tn = Klein(t.first);
+            for (const auto& t : texturen()) {
+                const std::string& tn = t.first;
                 if (tn.compare(0, ordner.size(), ordner) != 0 || tn.find('/', ordner.size()) != std::string::npos) continue;
                 auto endet = [&](const char* x) { const size_t l = std::strlen(x); return tn.size() >= l && tn.compare(tn.size() - l, l, x) == 0; };
-                if (endet("_cs") || endet("_c")) ordnerQuelle.tex.emplace_back("BaseColor", t.first);
-                else if (endet("_nam") || endet("_nm") || endet("_n")) ordnerQuelle.tex.emplace_back("Normal", t.first);
+                if (endet("_cs") || endet("_c")) ordnerQuelle.tex.emplace_back("BaseColor", *t.second);
+                else if (endet("_nam") || endet("_nm") || endet("_n")) ordnerQuelle.tex.emplace_back("Normal", *t.second);
             }
             if (!ordnerQuelle.tex.empty()) { treffer = &ordnerQuelle; r.weg = "ordner"; }
         }
@@ -339,7 +387,7 @@ bool Loese(fbgame::Spiel& spiel, const fbindex::Index& idx, const fbfigur::Model
     }
     protokoll.push_back("MATERIALIEN " + std::to_string(aus.size()) + " Meshes, davon " + std::to_string(mitTex) +
                         " mit Texturen; MeshAssets " + std::to_string(asset.size()) + ", MVDB-Eintraege " +
-                        std::to_string(mvdb.size()) + ", Bundles " + std::to_string(nummern.size()));
+                        std::to_string(mvdb.size()) + " aus " + std::to_string(datenbanken.size()) + " Dateien, Bundles " + std::to_string(nummern.size()));
     return true;
 }
 
@@ -380,6 +428,145 @@ bool SchreibeTexturen(fbgame::Spiel& spiel, const fbindex::Index& idx,
         const size_t n = name.size();
         return n > 3 && name[n - 3] == '_' && name[n - 2] == 'c' && (name[n - 1] == 'a' || name[n - 1] == 'm');
     };
+    // 1.49.0: Die Texturen werden gleichzeitig entpackt und geschrieben. Texturen mit
+    // demselben Dateinamen bleiben hintereinander im selben Faden: die zweite findet
+    // wie bisher die Datei der ersten vor. Zusammen belegen sie hoechstens 768 MB.
+    struct Ergebnis { Fertig f; std::vector<std::string> protokoll; bool neu = false, vorhanden = false; };
+    struct Belegt {
+        fbparallel::Speichergrenze& g;
+        size_t n;
+        Belegt(fbparallel::Speichergrenze& grenze, size_t menge) : g(grenze), n(menge) { g.Nimm(n); }
+        ~Belegt() { g.Gib(n); }
+        Belegt(const Belegt&) = delete;
+        Belegt& operator=(const Belegt&) = delete;
+    };
+    fbparallel::Speichergrenze speicher(size_t{ 768 } << 20);
+    auto verarbeite = [&](const fbbeipack::Textur& t, Ergebnis& erg) {
+        Fertig& f = erg.f;
+        std::optional<Belegt> belegt;                         // haelt den Platz bis zum Ende dieser Textur
+        const auto t0 = std::chrono::steady_clock::now();
+        const auto res = idx.res.find(t.name);
+        std::vector<uint8_t> kopfDaten;
+        std::string fe;
+        fbtextur::Kopf k;
+        if (res == idx.res.end() || res->second.resType != 0x6BDE20BAu) {
+            erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + ": keine Textur-RES im Index");
+        } else if (!spiel.HoleNachSha1(res->second.sha1, kopfDaten, fe) || !fbtextur::LiesKopf(kopfDaten, k, fe)) {
+            erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + ": Kopf nicht lesbar: " + fe);
+        } else {
+            f.format = k.format;
+            f.b = k.breite;
+            f.h = k.hoehe;
+            f.datei = ordner + trenner + Blatt(t.name) + (t.art == "normal" ? "_n" : "") + ".png";
+            const bool mitAlpha = (t.art == "farbe") && alphaIstDeckkraft(t.name);
+            if (mitAlpha) f.alpha = ordner + trenner + Blatt(t.name) + "_a.png";
+            const std::string blatt = Blatt(t.name);
+            const bool glanzAusA = (t.art == "farbe") && endung(blatt, "_cs");
+            const bool glanzAusB = (t.art == "normal") && endung(blatt, "_ns");
+            const bool metallAusB = (t.art == "normal") && endung(blatt, "_nm");
+            if (glanzAusA || glanzAusB) f.glanz = ordner + trenner + blatt + "_gloss.png";
+            if (metallAusB) f.metall = ordner + trenner + blatt + "_metal.png";
+            if (fbdatei::Existiert(f.datei) && (!mitAlpha || fbdatei::Existiert(f.alpha)) &&
+                (f.glanz.empty() || fbdatei::Existiert(f.glanz)) && (f.metall.empty() || fbdatei::Existiert(f.metall))) {
+                f.ok = true;
+                erg.vorhanden = true;
+                erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + " " + t.parameter + " " + fbtextur::FormatName(k.format) + " " +
+                                    std::to_string(k.breite) + "x" + std::to_string(k.hoehe) + " vorhanden");
+            } else {
+                belegt.emplace(speicher, static_cast<size_t>(k.breite) * k.hoehe * 16);
+                const auto ch = idx.chunks.find(fbtextur::ChunkGuid(k));
+                std::vector<uint8_t> chunk, rgba;
+                if (ch == idx.chunks.end()) {
+                    erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + ": Chunk " + fbtextur::ChunkGuid(k) + " fehlt im Index");
+                } else if (!spiel.HoleNachSha1(ch->second.sha1, chunk, fe) || !fbtextur::DekodiereMip0(k, chunk, rgba, fe)) {
+                    erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + ": " + fe);
+                } else {
+                    double mittel[4];
+                    fbtextur::Mittel(rgba, mittel);
+                    std::string zusatz = " mittel R=" + Z1(mittel[0]) + " G=" + Z1(mittel[1]) + " B=" + Z1(mittel[2]) +
+                                         " A=" + Z1(mittel[3]);
+                    int kanaele = 4;
+                    {
+                        double mw = 0.0;
+                        std::string fk;
+                        if (!f.glanz.empty()) {
+                            if (schreibeKanal(f.glanz, rgba, k.breite, k.hoehe, glanzAusA ? 3 : 2, mw, fk))
+                                zusatz += "; Glanz aus " + std::string(glanzAusA ? "A" : "B") + " (Mittel " + Z1(mw) + ")";
+                            else { erg.protokoll.push_back("TEXTUR " + blatt + ": Glanz-PNG " + fk); f.glanz.clear(); }
+                        }
+                        if (!f.metall.empty()) {
+                            if (schreibeKanal(f.metall, rgba, k.breite, k.hoehe, 2, mw, fk))
+                                zusatz += "; Metall aus B (Mittel " + Z1(mw) + ")";
+                            else { erg.protokoll.push_back("TEXTUR " + blatt + ": Metall-PNG " + fk); f.metall.clear(); }
+                        }
+                    }
+                    if (t.art == "normal") {
+                        double anteil = 0.0;
+                        fbtextur::BaueNormale(rgba, anteil);
+                        zusatz += "; altes B passte zu Z bei " + Z1(anteil * 100.0) + " %";
+                        kanaele = 3;
+                    } else if (t.art == "farbe") {
+                        kanaele = 3;
+                        if (mitAlpha) {
+                            std::vector<uint8_t> a(static_cast<size_t>(k.breite) * k.hoehe * 4);
+                            size_t zwei = 0;
+                            for (size_t i = 0, n = static_cast<size_t>(k.breite) * k.hoehe; i < n; ++i) {
+                                const uint8_t w = rgba[i * 4 + 3];
+                                a[i * 4 + 0] = a[i * 4 + 1] = a[i * 4 + 2] = w;
+                                a[i * 4 + 3] = 255;
+                                if (w < 16 || w > 239) ++zwei;
+                            }
+                            const double anteil = 100.0 * static_cast<double>(zwei) / (static_cast<double>(k.breite) * k.hoehe);
+                            zusatz += "; Alpha als Deckkraft, zweigipflig " + Z1(anteil) + " %";
+                            std::string fa;
+                            if (!fbtextur::SchreibePng(f.alpha, a, k.breite, k.hoehe, 3, fa)) {
+                                erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + ": Alpha-PNG " + fa);
+                                f.alpha.clear();
+                            }
+                        }
+                    }
+                    if (fbtextur::SchreibePng(f.datei, rgba, k.breite, k.hoehe, kanaele, fe)) {
+                        f.ok = true;
+                        erg.neu = true;
+                        erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + " " + t.parameter + " " + fbtextur::FormatName(k.format) +
+                                            " " + std::to_string(k.breite) + "x" + std::to_string(k.hoehe) + zusatz +
+                                            " -> neu (" + MillisText(t0) + ")");
+                    } else {
+                        erg.protokoll.push_back("TEXTUR " + Blatt(t.name) + ": PNG " + fe);
+                    }
+                }
+            }
+        }
+    };
+    std::vector<const fbbeipack::Textur*> auftraege;          // je Textur und Art einmal, in der Reihenfolge der Meshes
+    std::map<std::string, size_t> nummer;
+    std::vector<std::vector<size_t>> gruppen;                 // gleiche Dateinamen = gleiche Gruppe
+    {
+        std::map<std::string, size_t> gruppe;
+        for (const auto& m : mm)
+            for (const auto& t : m.texturen) {
+                if (t.name.empty() || t.name[0] == '?' || !nummer.emplace(t.name + "|" + t.art, auftraege.size()).second) continue;
+                // Die Bilder heissen <name>.png, <name>_n.png, _a, _gloss, _metal - eine Textur, die
+                // selbst schon so endet, gehoert deshalb zur gleichen Gruppe.
+                std::string stamm = Klein(Blatt(t.name));
+                for (const char* x : { "_n", "_a", "_gloss", "_metal" }) if (endung(stamm, x)) { stamm.resize(stamm.size() - std::strlen(x)); break; }
+                const auto g = gruppe.emplace(stamm, gruppen.size());
+                if (g.second) gruppen.emplace_back();
+                gruppen[g.first->second].push_back(auftraege.size());
+                auftraege.push_back(&t);
+            }
+    }
+    std::vector<Ergebnis> ergebnisse(auftraege.size());
+    fbparallel::Parallel(gruppen.size(), [&](size_t g) {
+        for (size_t i : gruppen[g]) {
+            try {
+                verarbeite(*auftraege[i], ergebnisse[i]);
+            } catch (const std::exception& x) {               // z. B. kein Speicher: diese Textur fehlt, der Import geht weiter
+                ergebnisse[i].f.ok = false;
+                ergebnisse[i].protokoll.push_back("TEXTUR " + Blatt(auftraege[i]->name) + ": " + x.what());
+            }
+        }
+    });
     std::map<std::string, Fertig> schon;
     size_t neu = 0, vorhanden = 0, fehlend = 0;
     for (auto& m : mm) {
@@ -388,101 +575,12 @@ bool SchreibeTexturen(fbgame::Spiel& spiel, const fbindex::Index& idx,
             const std::string schluessel = t.name + "|" + t.art;
             auto it = schon.find(schluessel);
             if (it == schon.end()) {
-                Fertig f;
-                const auto t0 = std::chrono::steady_clock::now();
-                const auto res = idx.res.find(t.name);
-                std::vector<uint8_t> kopfDaten;
-                std::string fe;
-                fbtextur::Kopf k;
-                if (res == idx.res.end() || res->second.resType != 0x6BDE20BAu) {
-                    protokoll.push_back("TEXTUR " + Blatt(t.name) + ": keine Textur-RES im Index");
-                } else if (!spiel.HoleNachSha1(res->second.sha1, kopfDaten, fe) || !fbtextur::LiesKopf(kopfDaten, k, fe)) {
-                    protokoll.push_back("TEXTUR " + Blatt(t.name) + ": Kopf nicht lesbar: " + fe);
-                } else {
-                    f.format = k.format;
-                    f.b = k.breite;
-                    f.h = k.hoehe;
-                    f.datei = ordner + trenner + Blatt(t.name) + (t.art == "normal" ? "_n" : "") + ".png";
-                    const bool mitAlpha = (t.art == "farbe") && alphaIstDeckkraft(t.name);
-                    if (mitAlpha) f.alpha = ordner + trenner + Blatt(t.name) + "_a.png";
-                    const std::string blatt = Blatt(t.name);
-                    const bool glanzAusA = (t.art == "farbe") && endung(blatt, "_cs");
-                    const bool glanzAusB = (t.art == "normal") && endung(blatt, "_ns");
-                    const bool metallAusB = (t.art == "normal") && endung(blatt, "_nm");
-                    if (glanzAusA || glanzAusB) f.glanz = ordner + trenner + blatt + "_gloss.png";
-                    if (metallAusB) f.metall = ordner + trenner + blatt + "_metal.png";
-                    if (fbdatei::Existiert(f.datei) && (!mitAlpha || fbdatei::Existiert(f.alpha)) &&
-                        (f.glanz.empty() || fbdatei::Existiert(f.glanz)) && (f.metall.empty() || fbdatei::Existiert(f.metall))) {
-                        f.ok = true;
-                        ++vorhanden;
-                        protokoll.push_back("TEXTUR " + Blatt(t.name) + " " + t.parameter + " " + fbtextur::FormatName(k.format) + " " +
-                                            std::to_string(k.breite) + "x" + std::to_string(k.hoehe) + " vorhanden");
-                    } else {
-                        const auto ch = idx.chunks.find(fbtextur::ChunkGuid(k));
-                        std::vector<uint8_t> chunk, rgba;
-                        if (ch == idx.chunks.end()) {
-                            protokoll.push_back("TEXTUR " + Blatt(t.name) + ": Chunk " + fbtextur::ChunkGuid(k) + " fehlt im Index");
-                        } else if (!spiel.HoleNachSha1(ch->second.sha1, chunk, fe) || !fbtextur::DekodiereMip0(k, chunk, rgba, fe)) {
-                            protokoll.push_back("TEXTUR " + Blatt(t.name) + ": " + fe);
-                        } else {
-                            double mittel[4];
-                            fbtextur::Mittel(rgba, mittel);
-                            std::string zusatz = " mittel R=" + Z1(mittel[0]) + " G=" + Z1(mittel[1]) + " B=" + Z1(mittel[2]) +
-                                                 " A=" + Z1(mittel[3]);
-                            int kanaele = 4;
-                            {
-                                double mw = 0.0;
-                                std::string fk;
-                                if (!f.glanz.empty()) {
-                                    if (schreibeKanal(f.glanz, rgba, k.breite, k.hoehe, glanzAusA ? 3 : 2, mw, fk))
-                                        zusatz += "; Glanz aus " + std::string(glanzAusA ? "A" : "B") + " (Mittel " + Z1(mw) + ")";
-                                    else { protokoll.push_back("TEXTUR " + blatt + ": Glanz-PNG " + fk); f.glanz.clear(); }
-                                }
-                                if (!f.metall.empty()) {
-                                    if (schreibeKanal(f.metall, rgba, k.breite, k.hoehe, 2, mw, fk))
-                                        zusatz += "; Metall aus B (Mittel " + Z1(mw) + ")";
-                                    else { protokoll.push_back("TEXTUR " + blatt + ": Metall-PNG " + fk); f.metall.clear(); }
-                                }
-                            }
-                            if (t.art == "normal") {
-                                double anteil = 0.0;
-                                fbtextur::BaueNormale(rgba, anteil);
-                                zusatz += "; altes B passte zu Z bei " + Z1(anteil * 100.0) + " %";
-                                kanaele = 3;
-                            } else if (t.art == "farbe") {
-                                kanaele = 3;
-                                if (mitAlpha) {
-                                    std::vector<uint8_t> a(static_cast<size_t>(k.breite) * k.hoehe * 4);
-                                    size_t zwei = 0;
-                                    for (size_t i = 0, n = static_cast<size_t>(k.breite) * k.hoehe; i < n; ++i) {
-                                        const uint8_t w = rgba[i * 4 + 3];
-                                        a[i * 4 + 0] = a[i * 4 + 1] = a[i * 4 + 2] = w;
-                                        a[i * 4 + 3] = 255;
-                                        if (w < 16 || w > 239) ++zwei;
-                                    }
-                                    const double anteil = 100.0 * static_cast<double>(zwei) / (static_cast<double>(k.breite) * k.hoehe);
-                                    zusatz += "; Alpha als Deckkraft, zweigipflig " + Z1(anteil) + " %";
-                                    std::string fa;
-                                    if (!fbtextur::SchreibePng(f.alpha, a, k.breite, k.hoehe, 3, fa)) {
-                                        protokoll.push_back("TEXTUR " + Blatt(t.name) + ": Alpha-PNG " + fa);
-                                        f.alpha.clear();
-                                    }
-                                }
-                            }
-                            if (fbtextur::SchreibePng(f.datei, rgba, k.breite, k.hoehe, kanaele, fe)) {
-                                f.ok = true;
-                                ++neu;
-                                protokoll.push_back("TEXTUR " + Blatt(t.name) + " " + t.parameter + " " + fbtextur::FormatName(k.format) +
-                                                    " " + std::to_string(k.breite) + "x" + std::to_string(k.hoehe) + zusatz +
-                                                    " -> neu (" + MillisText(t0) + ")");
-                            } else {
-                                protokoll.push_back("TEXTUR " + Blatt(t.name) + ": PNG " + fe);
-                            }
-                        }
-                    }
-                }
-                if (!f.ok) ++fehlend;
-                it = schon.emplace(schluessel, f).first;
+                Ergebnis& erg = ergebnisse[nummer.at(schluessel)];
+                for (std::string& z : erg.protokoll) protokoll.push_back(std::move(z));
+                if (erg.neu) ++neu;
+                if (erg.vorhanden) ++vorhanden;
+                if (!erg.f.ok) ++fehlend;
+                it = schon.emplace(schluessel, erg.f).first;
             }
             if (it->second.ok) {
                 t.datei = it->second.datei;

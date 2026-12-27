@@ -191,15 +191,15 @@ Wurzeln LiesWurzeln(fbgame::Spiel& spiel, const fbindex::Index& idx, fbanim::Que
             if (gs != nullptr && wert != nullptr) {
                 if (const fbebx::Wert* g = gs->Feldwert("AssetGuid")) {
                     const std::string k = fbgesicht::KeyAusGuid(Klein(g->text));
-                    fbgd::Datensatz d;
-                    std::string kl;
-                    if (!k.empty() && q.LiesAsset(k, d, kl)) {
+                    std::string name;
+                    bool nameDa = false;
+                    if (!k.empty() && q.NameVon(k, name, nameDa)) {              // 1.49.0: ohne die Bank zu lesen
                         const int v = static_cast<int>(wert->zahl);
-                        if (d.nameDa && d.name == "HeroCharacter.EnumGS" && v > 0) { w.held = v; w.heldGS = k; }
+                        if (nameDa && name == "HeroCharacter.EnumGS" && v > 0) { w.held = v; w.heldGS = k; }
                         if (v >= 0) {                                // 0.75.0: alle Zustaende sammeln
                             std::vector<int>& liste = w.zustaende[k];
                             if (std::find(liste.begin(), liste.end(), v) == liste.end()) liste.push_back(v);
-                            if (d.nameDa) w.zustandName[k] = d.name;
+                            if (nameDa) w.zustandName[k] = name;
                         }
                     }
                 }

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <map>
+#include <unordered_map>
 
 namespace fbfahrzeug {
 namespace {
@@ -105,14 +106,14 @@ std::string SucheSkelett(fbgame::Spiel& spiel, const fbindex::Index& idx, const 
     size_t besteBones = 0;
     for (const auto& kv : idx.ebx) {
         const std::string n = Klein(kv.first);
-        if (n.find("destruction") != std::string::npos || n.find("/old/") != std::string::npos) continue;
-        if (dicht(n).find(name) == std::string::npos) continue;
         // Nur Eintraege, die nach Skelett aussehen - sonst waeren es Tausende.
         // 1.13.0: "_ske" ueberall statt nur am Ende. Die Fahrzeugliste zaehlte
         // das schon seit 0.93.0 so, hier stand noch die alte, engere Regel -
         // deshalb meldete das Labor beim AT-ST "kein Skelett gefunden", obwohl
         // cinematics/objects/atst/atst_ske01 mit 32 Bones da ist.
         if (n.find("skel") == std::string::npos && n.find("_ske") == std::string::npos) continue;
+        if (n.find("destruction") != std::string::npos || n.find("/old/") != std::string::npos) continue;
+        if (dicht(n).find(name) == std::string::npos) continue;
         std::vector<uint8_t> roh;
         std::string f;
         fbebx::Datei e;
@@ -193,18 +194,21 @@ std::vector<Fahrzeug> Fahrzeuge(const fbindex::Index& idx) {
             if (f.skelett.empty() || p.second.size() < f.skelett.size()) { f.skelett = p.second; f.skelettFremd = true; }
         }
     }
-    // Animationssaetze ebenso: auch ausserhalb des Ordners nach dem Namen
+    // Animationssaetze ebenso: auch ausserhalb des Ordners nach dem Namen.
+    // 1.49.0: die Kandidaten einmal sammeln - vorher ging jedes Fahrzeug durch alle 155 117 EBX-Namen.
+    std::vector<std::pair<std::string, std::string>> animsets;   // (dichter Name, EBX)
+    for (const auto& e : idx.ebx) {
+        const std::string n = Klein(e.first);
+        if (n.find("_animset") == std::string::npos || n.find("destruction") != std::string::npos) continue;
+        animsets.push_back({ dicht(n), e.first });
+    }
     for (auto& kv : fz) {
         Fahrzeug& f = kv.second;
         if (!f.animsets.empty()) continue;
         const std::string name = dicht(FahrzeugSchluessel(kv.first));
         if (name.size() < 4) continue;
-        for (const auto& e : idx.ebx) {
-            const std::string n = Klein(e.first);
-            if (n.find("_animset") == std::string::npos || n.find("destruction") != std::string::npos) continue;
-            if (dicht(n).find(name) == std::string::npos) continue;
-            if (f.animsets.size() < 32) f.animsets.push_back(e.first);
-        }
+        for (const auto& e : animsets)
+            if (e.first.find(name) != std::string::npos && f.animsets.size() < 32) f.animsets.push_back(e.second);
     }
     // 0.87.0: Ordner mit gleichem dichten Namen zusammenlegen - der AT-ST liegt
     // in "ground/at-st" (Kopf, Geschosse) UND "ground/atst" (der Rumpf).
@@ -229,16 +233,21 @@ std::vector<Fahrzeug> Fahrzeuge(const fbindex::Index& idx) {
     // 0.88.0: MeshSets auch AUSSERHALB von gameplay/vehicles/ suchen - beim
     // AT-ST enthalten seine zehn eigenen MeshSets nur Kopf-Cluster, Geschosse
     // und Zerstoerungsteile; der Rumpf muss woanders liegen.
+    // 1.49.0: auch hier die Kandidaten nur einmal sammeln.
+    std::vector<std::pair<std::string, const std::pair<const std::string, fbindex::Eintrag>*>> fremdeMeshes;   // (dichter Name, MeshSet)
+    for (const auto& r : idx.res) {
+        if (r.second.resType != 0x49B156D4u) continue;
+        const std::string n = Klein(r.first);
+        if (OrdnerVon(n).empty()) fremdeMeshes.push_back({ dicht(n), &r });   // die eigenen sind schon drin
+    }
     for (auto& kv : fz) {
         Fahrzeug& f = kv.second;
         const std::string name = dicht(FahrzeugSchluessel(kv.first));
         if (name.size() < 4) continue;
-        for (const auto& r : idx.res) {
-            if (r.second.resType != 0x49B156D4u) continue;
-            const std::string n = Klein(r.first);
-            if (!OrdnerVon(n).empty()) continue;                       // die eigenen sind schon drin
-            if (dicht(n).find(name) == std::string::npos) continue;
+        for (const auto& kandidat : fremdeMeshes) {
+            if (kandidat.first.find(name) == std::string::npos) continue;
             if (f.meshsetNamen.size() >= 128) break;
+            const auto& r = *kandidat.second;
             if (std::find(f.meshsetNamen.begin(), f.meshsetNamen.end(), r.first) != f.meshsetNamen.end()) continue;
             f.meshsetNamen.push_back(r.first);
             ++f.meshsets;
@@ -260,6 +269,51 @@ std::vector<Fahrzeug> Fahrzeuge(const fbindex::Index& idx) {
         aus.push_back(std::move(f));
     }
     return aus;
+}
+
+std::vector<size_t> TexturenJeFahrzeug(const fbindex::Index& idx, const std::vector<Fahrzeug>& fahrzeuge) {
+    // 1.03.0: Texturen des Fahrzeugordners zaehlen - im Fenster stand bei jedem
+    // Fahrzeug "0 textures".
+    // 1.19.0: Auch Texturen ausserhalb des Fahrzeugordners zaehlen - beim AT-TE
+    // stand "0 textures", obwohl er welche hat; seine Teile liegen in mehreren
+    // Ordnern. Gezaehlt wird nach dem dichten Fahrzeugnamen (at_te -> "atte"),
+    // nur ganze Wortteile: "atte" steckt sonst auch in "sc-atte-rgun".
+    // 1.49.0: Jede Textur einmal zerlegen und nachschlagen. Vorher zerlegte jedes
+    // Fahrzeug alle Texturen neu (2,4 s bei jedem ersten Oeffnen).
+    std::vector<size_t> zahl(fahrzeuge.size(), 0), zuletzt(fahrzeuge.size(), 0);
+    std::unordered_map<std::string, std::vector<size_t>> nachOrdner, nachName;
+    for (size_t i = 0; i < fahrzeuge.size(); ++i) {
+        nachOrdner[fahrzeuge[i].ordner].push_back(i);
+        std::string dicht;
+        for (char c : fahrzeuge[i].name) if (c != '-' && c != '_' && c != ' ') dicht += c;
+        if (dicht.size() >= 4) nachName[dicht].push_back(i);
+    }
+    size_t nr = 0;
+    auto treffer = [&](const std::unordered_map<std::string, std::vector<size_t>>& in, const std::string& k) {
+        const auto it = in.find(k);
+        if (it == in.end()) return;
+        for (size_t i : it->second) if (zuletzt[i] != nr) { zuletzt[i] = nr; ++zahl[i]; }          // je Fahrzeug nur einmal
+    };
+    std::vector<std::string> teile;
+    for (const auto& t : idx.res) {
+        if (t.second.resType != 0x6BDE20BAu) continue;
+        ++nr;
+        const std::string n = Klein(t.first);
+        const std::string o = OrdnerVon(n);
+        if (!o.empty()) treffer(nachOrdner, std::string(kWurzel) + o);
+        teile.clear();
+        std::string cur;
+        for (char c : n) {
+            if (c == '/' || c == '_' || c == '-' || c == '.') { if (!cur.empty()) teile.push_back(cur); cur.clear(); }
+            else cur += c;
+        }
+        if (!cur.empty()) teile.push_back(cur);
+        for (size_t a = 0; a < teile.size(); ++a) {
+            std::string zus;
+            for (size_t b = a; b < teile.size() && b < a + 3; ++b) { zus += teile[b]; if (zus.size() >= 4) treffer(nachName, zus); }
+        }
+    }
+    return zahl;
 }
 
 } // namespace fbfahrzeug

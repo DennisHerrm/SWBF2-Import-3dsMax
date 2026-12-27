@@ -307,7 +307,7 @@ bool LiesBasispose(fbgame::Spiel& spiel, const fbindex::Index& idx, const Modell
         std::vector<uint8_t> daten;
         std::string f;
         fbebx::Datei e;
-        if (!spiel.HoleNachSha1(kv.second.sha1, daten, f) || !e.Lies(daten, f)) continue;
+        if (!spiel.HoleNachSha1(kv.second.sha1, daten, f) || !fbebx::EnthaeltText(daten, "BasePoseTransforms") || !e.Lies(daten, f)) continue;
         const auto eigen = meshBones.find(klein(kv.first) + "_mesh");
         for (const fbebx::BasisPose& bp : fbebx::LiesBasisPosen(e)) {
             size_t neu = 0, doppelt = 0, draussen = 0, fremd = 0;

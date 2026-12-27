@@ -22,12 +22,14 @@
 #include "fbgd.h"
 #include "fbgdwerte.h"
 #include "fbindex.h"
+#include "fbnetz.h"
 
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace fbanim {
@@ -63,6 +65,7 @@ struct ClipEintrag {
     std::string anzeige;
     float fps = 0.0f;
     size_t controller = 0;
+    uint64_t kette = 0;                          // 1.49.0: ChannelToDofAsset - Clips mit derselben Kette bewegen dieselben Kanaele
 };
 
 class Quelle {
@@ -78,10 +81,6 @@ public:
     // fortschritt(fertig) kommt immer aus dem aufrufenden Faden.
     void EntpackeViele(const std::vector<ClipEintrag>& liste, std::vector<Clip>& aus, std::vector<char>& gut, std::vector<std::string>& fehler,
                        const std::function<void(size_t)>& fortschritt);
-    // 1.49.0: die Skelettsuche zwischen den Starten von Max merken (siehe fbanim.cpp)
-    void HoleAlleRigs();
-    bool SpeichereRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& fehler);
-    bool LadeRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& grund);
 
     // Ein beliebiger Eintrag nach seinem __key (16 Hexzeichen): Bank, Klasse,
     // Name - und als ClipEintrag, falls es eine Animation ist (0.42.0, fuer
@@ -118,6 +117,8 @@ public:
     bool HatKey(const std::string& key) const { return nachKey_.count(key) != 0; }
     // Ein beliebiges ANT-Asset nach Schluessel lesen (0.69.0, fuer die Zuordnung).
     bool LiesAsset(const std::string& key, fbgd::Datensatz& ds, std::string& klasse);
+    // Nur der Name eines Assets (1.49.0: aus dem Netz, ohne die Bank zu lesen). false = Key unbekannt.
+    bool NameVon(const std::string& key, std::string& name, bool& nameDa) const;
 
     // Assets einer Bank nach Klasse und Namensteil suchen (0.78.0): so findet
     // sich der 3p-Automat, den die Wurzeln der Figuren nicht erreichen.
@@ -146,28 +147,23 @@ private:
     using BankDaten = std::pair<std::vector<uint8_t>, fbgd::Bank>;
     std::map<size_t, BankDaten> cache_;
     const BankDaten* HoleBank(size_t bank);
-    bool rigsNeu_ = false;                                                   // seit dem letzten Speichern kam etwas dazu
-    std::map<size_t, std::vector<long long>> rigDofs_;                       // Rig -> DofIds
+    Netz netz_;                                                              // 1.49.0, siehe fbnetz.h
+    std::unordered_map<int64_t, uint32_t> dofNr_;                            // DofId -> Zeile in rigBits_
+    std::vector<uint64_t> rigBits_;                                          // je DofId ein Bit je Rig
+    size_t rigBreite_ = 0;                                                   // Woerter je Zeile
+    void BaueRigBits();
     std::map<size_t, std::pair<std::vector<std::string>, std::string>> rigNamen_;  // Rig -> Slotnamen, Key
-    std::map<std::string, std::pair<std::string, float>> controller_;       // Clip-Key -> (Name, FPS)
     // 0.65.2: Namenskette je ChannelToDofAsset zwischengespeichert. Die Suche
     // ueber alle Rigs kostete ~0,1 s je Clip (Labor E1: 1130 s fuer VBR, Max:
     // 240 Clips in 27 s). Viele Clips teilen dasselbe ChannelToDofAsset.
     struct NamenErgebnis { std::vector<std::string> namen; std::string rig; size_t benannt = 0, rigTreffer = 0, dofs = 0, nachbenannt = 0, uneinig = 0; };
-    std::map<std::string, NamenErgebnis> namenCache_;
-    // 1.12.0: die DofIds jedes Rigs als Menge - einmal gebaut. Vorher baute
-    // NamenFuer diese Menge fuer JEDE Kanalkette und JEDES Rig neu; bei 22 000
-    // Clips und Hunderten Rigs lief das Labor deshalb stundenlang.
-    std::map<size_t, std::set<long long>> rigDofSet_;
-    const std::set<long long>& RigDofSet(size_t rig);
-    const NamenErgebnis& NamenFuer(const fbgd::Felder& basis);
-    std::map<std::string, size_t> controllerZahl_;
+    std::map<uint64_t, NamenErgebnis> namenCache_;
+    const NamenErgebnis& NamenFuer(uint64_t kette);
 
     const fbgd::Eintrag* Satz(const Ort& o, fbgd::Datensatz& ds, bool kompakt = false);
     static bool Dekodiere(const ClipEintrag& c, const std::string& bank, const std::string& klasse, const fbgd::Datensatz& ds, const NamenErgebnis& ne,
                           Clip& aus, std::string& fehler);
-    void SlotsVon(const std::string& key, int tiefe, std::set<std::string>& gesehen, std::vector<std::string>& namen);
-    const std::vector<long long>& RigDofs(size_t r);
+    void SlotsVon(uint32_t knoten, int tiefe, std::set<uint32_t>& gesehen, std::vector<std::string>& namen) const;
     const std::pair<std::vector<std::string>, std::string>& RigNamen(size_t r);
 };
 

@@ -3,6 +3,7 @@
 // ============================================================
 #include "fbgame.h"
 #include "fbdatei.h"
+#include "fbparallel.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -326,29 +327,40 @@ std::string Spiel::CasPfad(const CatFund& f) const {
 }
 
 bool Spiel::LiesKataloge(std::string& fehler) {
+    // 1.49.0: die Kataloge gleichzeitig lesen und danach in der alten Reihenfolge
+    // eintragen - bei doppelten SHA-1 gewinnt weiter der erste Fund.
+    struct Teil { std::string nativ, pfad; fbcas::Katalog k; bool gut = false; };
+    std::vector<Teil> teile;
     for (const Katalogangabe& kat : kataloge_) {
         if (!kat.gueltig || kat.name.empty()) continue;
         for (const char* praefix : { "native_data/", "native_patch/" }) {
-            const std::string nativ = std::string(praefix) + kat.name + "/cas.cat";
-            const std::string p = Aufloesen(nativ);
-            if (p.empty()) continue;
-            std::vector<uint8_t> roh;
-            if (!fbcas::LiesDatei(p, roh, fehler)) continue;
-            fbcas::Katalog k;
-            if (!fbcas::LiesKatalog(roh, k, fehler)) continue;
-            const uint32_t nr = static_cast<uint32_t>(katalogNativ_.size());
-            katalogNativ_.push_back(nativ.substr(0, nativ.size() - 8));          // ohne "/cas.cat"
-            catEintraege_.reserve(catEintraege_.size() + k.eintraege.size());
-            for (const fbcas::CatEintrag& e : k.eintraege) {
-                if (e.logischerVersatz != 0) continue;
-                CatFund f;
-                f.eintrag = e;
-                f.katalog = nr;
-                catEintraege_.emplace(ShaAus(e.sha1), f);                        // der erste Fund bleibt
-            }
-            for (const fbcas::CatPatch& pp : k.patches) {
-                catPatches_.emplace(ShaAus(pp.sha1), pp);
-            }
+            Teil t;
+            t.nativ = std::string(praefix) + kat.name + "/cas.cat";
+            t.pfad = Aufloesen(t.nativ);
+            if (!t.pfad.empty()) teile.push_back(std::move(t));
+        }
+    }
+    fbparallel::Parallel(teile.size(), [&](size_t i) {
+        std::vector<uint8_t> roh;
+        std::string f;
+        teile[i].gut = fbcas::LiesDatei(teile[i].pfad, roh, f) && fbcas::LiesKatalog(roh, teile[i].k, f);
+    });
+    size_t gesamt = catEintraege_.size();
+    for (const Teil& t : teile) if (t.gut) gesamt += t.k.eintraege.size();
+    catEintraege_.reserve(gesamt);
+    for (const Teil& t : teile) {
+        if (!t.gut) continue;
+        const uint32_t nr = static_cast<uint32_t>(katalogNativ_.size());
+        katalogNativ_.push_back(t.nativ.substr(0, t.nativ.size() - 8));          // ohne "/cas.cat"
+        for (const fbcas::CatEintrag& e : t.k.eintraege) {
+            if (e.logischerVersatz != 0) continue;
+            CatFund f;
+            f.eintrag = e;
+            f.katalog = nr;
+            catEintraege_.emplace(ShaAus(e.sha1), f);                            // der erste Fund bleibt
+        }
+        for (const fbcas::CatPatch& pp : t.k.patches) {
+            catPatches_.emplace(ShaAus(pp.sha1), pp);
         }
     }
     fehler.clear();

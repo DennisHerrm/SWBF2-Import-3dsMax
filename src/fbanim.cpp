@@ -12,6 +12,7 @@
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <unordered_map>
 
 namespace fbanim {
 
@@ -49,6 +50,13 @@ std::vector<long long> Ganze(const fbgd::Felder& f, const char* n) {
     return v;
 }
 
+// Der Verweis eines Clips auf seine Kanalliste (ChannelToDofAsset), 0 = keiner.
+uint64_t KetteAus(const fbgd::Felder& basis) {
+    const fbgd::Wert* w = fbgd::Feld(basis, "ChannelToDofAsset");
+    uint64_t k = 0;
+    return w != nullptr && KeyAusText(w->text, k) ? k : 0;
+}
+
 // fb_anim._eindeutig: zwei Kanaele duerfen nicht denselben Namen tragen.
 std::string Eindeutig(const std::set<std::string>& da, const std::string& n) {
     if (!da.count(n)) return n;
@@ -80,115 +88,296 @@ const fbgd::Eintrag* Quelle::Satz(const Ort& o, fbgd::Datensatz& ds, bool kompak
     return &e;
 }
 
-bool Quelle::Baue(fbgame::Spiel& spiel, const fbindex::Index& idx, std::string& fehler) {
-    spiel_ = &spiel;
-    for (const auto& kv : idx.res) {
-        if (kv.second.resType != 0x51A3C853u) continue;
-        std::vector<uint8_t> roh;
-        std::string f;
-        fbgd::Bank b;
-        if (!spiel.HoleNachSha1(kv.second.sha1, roh, f) || !fbgd::LiesBank(roh, b, f)) continue;
-        const size_t bi = bankName_.size();
-        bankName_.push_back(kv.first);
-        bankSha_.push_back(kv.second.sha1);
-        for (size_t ei = 0; ei < b.eintraege.size(); ++ei) {
-            const fbgd::Eintrag& e = b.eintraege[ei];
-            fbgd::Datensatz ds;
-            fbgd::LiesDatensatz(roh, b, e, ds, 1);
-            if (const fbgd::Wert* k = fbgd::Feld(ds.felder, "__key")) nachKey_[k->text] = Ort{ bi, ei };
-            if (e.klassenName == "RigAsset") rigs_.push_back(Ort{ bi, ei });
-            if (e.klassenName == "ClipControllerAsset") {
+// ------------------------------------------------------------
+//  Alle Baenke einmal lesen (1.49.0: auf mehreren Kernen, mit dem ANT-Netz)
+//
+//  Jeder Faden liest eine Bank und legt ab, was davon gebraucht wird; danach
+//  wird in der Reihenfolge der Baenke zusammengefuegt. Bei Assets, die in
+//  mehreren Baenken stehen, gilt wie immer das letzte.
+// ------------------------------------------------------------
+namespace {
+
+struct BankErgebnis {
+    struct Knoten { uint64_t key = 0; bool keyDa = false; uint32_t name = Netz::kOhne; uint32_t klasse = 0; int32_t zahl = 0; };
+    struct Kante { uint64_t ziel; uint32_t art; };
+    struct Controller { uint64_t anim; uint32_t name; float fps; };
+    bool gut = false;
+    std::vector<Knoten> knoten;                 // je Eintrag der Bank
+    Reihe<Kante> kanten;
+    Reihe<int64_t> dofs;
+    Reihe<uint32_t> slots;
+    std::vector<std::string> klassen;
+    std::string texte;
+    std::vector<uint32_t> rigs;                 // Eintragsnummern
+    Reihe<int64_t> rigDofs, rigStarts;
+    Reihe<uint64_t> rigSets;
+    std::vector<ClipEintrag> clips;
+    std::vector<Controller> controller;
+
+    uint32_t Merke(const std::string& s) {
+        const uint32_t v = static_cast<uint32_t>(texte.size());
+        texte.append(s.c_str(), s.size() + 1);
+        return v;
+    }
+};
+
+// Alle Keys eines Feldes in der Reihenfolge von SammleKeys.
+void KeysNach(const fbgd::Wert& w, uint32_t art, std::vector<BankErgebnis::Kante>& aus) {
+    uint64_t k = 0;
+    if (w.art == fbgd::Wert::Art::Hex && KeyAusText(w.text, k)) aus.push_back({ k, art });
+    for (const fbgd::Wert& x : w.werte) KeysNach(x, Netz::kVerweis, aus);
+    for (const auto& satz : w.saetze) for (const auto& p : satz) KeysNach(p.second, Netz::kVerweis, aus);
+}
+
+void ListeNach(const fbgd::Wert* w, uint32_t art, std::vector<BankErgebnis::Kante>& aus) {
+    if (w == nullptr) return;
+    uint64_t k = 0;
+    for (const fbgd::Wert& x : w->werte) if (KeyAusText(x.text, k)) aus.push_back({ k, art });
+}
+
+template <class T>
+void ZahlenNach(const std::vector<long long>& v, Reihe<T>& r) { r.werte.insert(r.werte.end(), v.begin(), v.end()); }
+
+void LiesBankErgebnis(const std::vector<uint8_t>& roh, const fbgd::Bank& b, BankErgebnis& aus) {
+    std::map<std::string, uint32_t> klassenNr;
+    aus.knoten.resize(b.eintraege.size());
+    fbgd::Datensatz ds;
+    for (size_t ei = 0; ei < b.eintraege.size(); ++ei) {
+        const fbgd::Eintrag& e = b.eintraege[ei];
+        const std::string& kl = e.klassenName;
+        const bool clip = EndetAuf(kl, "AnimationAsset");
+        // Bei Clips genuegen Kopf und Basis; ihre Kurven sind der groesste Teil der Bank.
+        fbgd::LiesDatensatz(roh, b, e, ds, clip ? 1 : 0, true);
+        BankErgebnis::Knoten& kn = aus.knoten[ei];
+        const auto nr = klassenNr.emplace(kl, static_cast<uint32_t>(aus.klassen.size()));
+        if (nr.second) aus.klassen.push_back(kl);
+        kn.klasse = nr.first->second;
+        const fbgd::Wert* k = fbgd::Feld(ds.felder, "__key");
+        kn.keyDa = k != nullptr && KeyAusText(k->text, kn.key);
+        if (ds.nameDa) kn.name = aus.Merke(ds.name);
+        if (clip) {
+            ClipEintrag c;
+            c.eintrag = ei;
+            c.name = ds.nameDa ? ds.name : std::string();
+            if (k != nullptr) c.key = k->text;
+            c.klasse = kl;
+            if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "CodecType")) c.codec = fbgd::Codec(w->ganz);
+            c.endFrame = static_cast<int32_t>(Ganz(ds.basis, "EndFrame", -1));
+            if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimOffset")) if (w->art == fbgd::Wert::Art::Gleit) c.trimStart = w->gleit;
+            if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimmedDuration")) if (w->art == fbgd::Wert::Art::Gleit) c.trimDauer = w->gleit;
+            c.kette = KetteAus(ds.basis);
+            aus.clips.push_back(std::move(c));
+        } else {
+            std::vector<BankErgebnis::Kante>& kanten = aus.kanten.werte;
+            const fbgd::Wert* auswahl = kl == "IndexChooserControllerAsset" ? fbgd::Feld(ds.felder, "ChoiceAssetList") : nullptr;
+            for (const auto* fs : { &ds.basis, &ds.felder })
+                for (const auto& p : *fs) {
+                    if (p.first == "__key" || p.first == "__base" || &p.second == auswahl) continue;
+                    KeysNach(p.second, auswahl != nullptr ? Netz::kDirekt : Netz::kVerweis, kanten);
+                }
+            ListeNach(auswahl, Netz::kAuswahl, kanten);
+            if (kl == "StateFlowTransitionAsset" || kl == "SignalChooserEntryAsset") {
+                const bool uebergang = kl == "StateFlowTransitionAsset";
+                ListeNach(fbgd::Feld(ds.felder, uebergang ? "ConditionsRequiredTrue" : "TrueSignals"), Netz::kWahr, kanten);
+                ListeNach(fbgd::Feld(ds.felder, uebergang ? "ConditionsRequiredFalse" : "FalseSignals"), Netz::kFalsch, kanten);
+            }
+            if (kl == "ClipControllerAsset") {
                 const fbgd::Wert* anim = fbgd::Feld(ds.felder, "Anim");
                 const fbgd::Wert* fps = fbgd::Feld(ds.felder, "FPS");
-                if (anim != nullptr && !anim->text.empty()) {
-                    auto& z = controller_[anim->text];
-                    if (z.first.empty() && ds.nameDa) z.first = ds.name;
-                    if (z.second == 0.0f && fps != nullptr && fps->art == fbgd::Wert::Art::Gleit) z.second = fps->gleit;
-                    ++controllerZahl_[anim->text];
+                uint64_t a = 0;
+                if (anim != nullptr && KeyAusText(anim->text, a)) {
+                    kanten.push_back({ a, Netz::kAnim });
+                    aus.controller.push_back({ a, kn.name, fps != nullptr && fps->art == fbgd::Wert::Art::Gleit ? fps->gleit : 0.0f });
                 }
             }
-            if (EndetAuf(e.klassenName, "AnimationAsset")) {
-                ClipEintrag c;
-                c.bank = bi;
-                c.eintrag = ei;
-                c.name = ds.nameDa ? ds.name : std::string();
-                if (const fbgd::Wert* k = fbgd::Feld(ds.felder, "__key")) c.key = k->text;
-                c.klasse = e.klassenName;
-                if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "CodecType")) c.codec = fbgd::Codec(w->ganz);
-                c.endFrame = static_cast<int32_t>(Ganz(ds.basis, "EndFrame", -1));
-                if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimOffset")) if (w->art == fbgd::Wert::Art::Gleit) c.trimStart = w->gleit;
-                if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "TrimmedDuration")) if (w->art == fbgd::Wert::Art::Gleit) c.trimDauer = w->gleit;
-                clips_.push_back(c);
+            if (kl == "EnumBoolAsset") {
+                const fbgd::Wert* quelle = fbgd::Feld(ds.felder, "Source");
+                const fbgd::Wert* wert = fbgd::Feld(ds.felder, "Value");
+                uint64_t q = 0;
+                if (quelle != nullptr && wert != nullptr && KeyAusText(quelle->text, q)) {
+                    kanten.push_back({ q, Netz::kQuelle });
+                    kn.zahl = static_cast<int32_t>(wert->ganz);
+                }
+            }
+            for (const char* feld : { "LayoutAssets", "Children" }) ListeNach(fbgd::Feld(ds.felder, feld), Netz::kKind, kanten);
+            if (kl == "LayoutAsset") {
+                if (const fbgd::Wert* sl = fbgd::Feld(ds.felder, "Slots"))
+                    for (const auto& satz : sl->saetze) {
+                        std::string n;
+                        for (const auto& p : satz) if (p.first == "Name" && p.second.textDa) n = p.second.text;
+                        aus.slots.werte.push_back(aus.Merke(n));
+                    }
+            }
+            if (kl == "RigAsset") {
+                aus.rigs.push_back(static_cast<uint32_t>(ei));
+                ZahlenNach(Ganze(ds.felder, "DofIds"), aus.rigDofs);
+                aus.rigDofs.Zu();
+                ZahlenNach(Ganze(ds.felder, "DofSetIdIndices"), aus.rigStarts);
+                aus.rigStarts.Zu();
+                if (const fbgd::Wert* sets = fbgd::Feld(ds.felder, "RigDofSets"))
+                    for (const fbgd::Wert& x : sets->werte) { uint64_t s = 0; KeyAusText(x.text, s); aus.rigSets.werte.push_back(s); }
+                aus.rigSets.Zu();
+            } else {
+                ZahlenNach(Ganze(ds.felder, "DofIds"), aus.dofs);
             }
         }
+        aus.kanten.Zu();
+        aus.dofs.Zu();
+        aus.slots.Zu();
     }
-    if (bankName_.empty()) { fehler = "keine lesbare AssetBank"; return false; }
+    aus.gut = true;
+}
+
+} // namespace
+
+bool Quelle::Baue(fbgame::Spiel& spiel, const fbindex::Index& idx, std::string& fehler) {
+    spiel_ = &spiel;
+    std::vector<const std::pair<const std::string, fbindex::Eintrag>*> baenke;
+    for (const auto& kv : idx.res) if (kv.second.resType == 0x51A3C853u) baenke.push_back(&kv);
+    // Die groessten zuerst, sonst rechnet am Ende ein Faden allein an einer 317-MB-Bank.
+    std::vector<size_t> reihe(baenke.size());
+    for (size_t i = 0; i < reihe.size(); ++i) reihe[i] = i;
+    std::stable_sort(reihe.begin(), reihe.end(), [&](size_t a, size_t b) { return baenke[a]->second.originalSize > baenke[b]->second.originalSize; });
+    std::vector<BankErgebnis> erg(baenke.size());
+    fbparallel::Speichergrenze grenze(size_t{ 400 } << 20);
+    fbparallel::Parallel(reihe.size(), [&](size_t i) {
+        const size_t bi = reihe[i];
+        const size_t groesse = baenke[bi]->second.originalSize;
+        grenze.Nimm(groesse);
+        try {
+            std::vector<uint8_t> roh;
+            std::string f;
+            fbgd::Bank b;
+            if (spiel.HoleNachSha1(baenke[bi]->second.sha1, roh, f) && fbgd::LiesBank(roh, b, f)) LiesBankErgebnis(roh, b, erg[bi]);
+        } catch (...) {
+            erg[bi] = BankErgebnis();                       // zu wenig Speicher: wie eine unlesbare Bank
+        }
+        grenze.Gib(groesse);
+    });
+
+    std::vector<const BankErgebnis*> gut;
+    for (size_t i = 0; i < baenke.size(); ++i) {
+        if (!erg[i].gut) continue;
+        bankName_.push_back(baenke[i]->first);
+        bankSha_.push_back(baenke[i]->second.sha1);
+        gut.push_back(&erg[i]);
+    }
+    if (gut.empty()) { fehler = "keine lesbare AssetBank"; return false; }
+
+    // Je Key der letzte Eintrag, aufsteigend nach Key.
+    struct Platz { uint64_t key; uint32_t bank, eintrag; };
+    std::vector<Platz> plaetze;
+    for (uint32_t bi = 0; bi < gut.size(); ++bi)
+        for (uint32_t ei = 0; ei < gut[bi]->knoten.size(); ++ei)
+            if (gut[bi]->knoten[ei].keyDa) plaetze.push_back({ gut[bi]->knoten[ei].key, bi, ei });
+    std::sort(plaetze.begin(), plaetze.end(), [](const Platz& a, const Platz& b) {
+        return a.key != b.key ? a.key < b.key : (a.bank != b.bank ? a.bank < b.bank : a.eintrag < b.eintrag);
+    });
+    size_t n = 0;
+    for (size_t i = 0; i < plaetze.size(); ++i) if (i + 1 == plaetze.size() || plaetze[i + 1].key != plaetze[i].key) plaetze[n++] = plaetze[i];
+    plaetze.resize(n);
+
+    netz_ = Netz();
+    std::unordered_map<std::string, uint32_t> textNr;
+    auto merke = [&](const char* t) {
+        const auto e = textNr.emplace(t, static_cast<uint32_t>(netz_.texte.size()));
+        if (e.second) netz_.texte.append(e.first->first.c_str(), e.first->first.size() + 1);
+        return e.first->second;
+    };
+    std::map<std::string, uint16_t> klassenNr;
+    for (const Platz& p : plaetze) {
+        nachKey_.emplace_hint(nachKey_.end(), KeyAlsText(p.key), Ort{ p.bank, p.eintrag });
+        const BankErgebnis& g = *gut[p.bank];
+        const BankErgebnis::Knoten& kn = g.knoten[p.eintrag];
+        const auto kl = klassenNr.emplace(g.klassen[kn.klasse], static_cast<uint16_t>(netz_.klassen.size()));
+        if (kl.second) netz_.klassen.push_back(kl.first->first);
+        netz_.key.push_back(p.key);
+        netz_.klasse.push_back(kl.first->second);
+        netz_.name.push_back(kn.name == Netz::kOhne ? Netz::kOhne : merke(g.texte.c_str() + kn.name));
+        netz_.zahl.push_back(kn.zahl);
+        netz_.dofs.werte.insert(netz_.dofs.werte.end(), g.dofs.Von(p.eintrag), g.dofs.Bis(p.eintrag));
+        netz_.dofs.Zu();
+        for (const uint32_t* s = g.slots.Von(p.eintrag); s != g.slots.Bis(p.eintrag); ++s) netz_.slots.werte.push_back(merke(g.texte.c_str() + *s));
+        netz_.slots.Zu();
+    }
+    netz_.BaueSuche();
+    // Verweise auf Assets, die in keiner Bank stehen, zaehlen nur bei Auswahllisten und Clips.
+    auto jedeKante = [&](const std::function<void(const BankErgebnis::Kante&, uint32_t)>& fn, const std::function<void()>& ende) {
+        for (const Platz& p : plaetze) {
+            const BankErgebnis& g = *gut[p.bank];
+            for (const BankErgebnis::Kante* k = g.kanten.Von(p.eintrag); k != g.kanten.Bis(p.eintrag); ++k) fn(*k, netz_.Nummer(k->ziel));
+            if (ende) ende();
+        }
+    };
+    jedeKante([&](const BankErgebnis::Kante& k, uint32_t nr) {
+        if (nr == Netz::kOhne && (k.art == Netz::kAuswahl || k.art == Netz::kAnim)) netz_.fremd.push_back(k.ziel);
+    }, nullptr);
+    std::sort(netz_.fremd.begin(), netz_.fremd.end());
+    netz_.fremd.erase(std::unique(netz_.fremd.begin(), netz_.fremd.end()), netz_.fremd.end());
+    jedeKante([&](const BankErgebnis::Kante& k, uint32_t nr) {
+        if (nr == Netz::kOhne) {
+            if (k.art != Netz::kAuswahl && k.art != Netz::kAnim) return;
+            nr = static_cast<uint32_t>(netz_.key.size() + static_cast<size_t>(std::lower_bound(netz_.fremd.begin(), netz_.fremd.end(), k.ziel) - netz_.fremd.begin()));
+        }
+        netz_.kanten.werte.push_back(k.art << 28 | nr);
+    }, [&] { netz_.kanten.Zu(); });
+
+    // Rigs, Clips und ihre Controller in der Reihenfolge der Baenke.
+    struct Steuer { uint32_t name = Netz::kOhne; const BankErgebnis* bank = nullptr; float fps = 0.0f; size_t zahl = 0; };
+    std::unordered_map<uint64_t, Steuer> steuer;
+    for (uint32_t bi = 0; bi < gut.size(); ++bi) {
+        const BankErgebnis& g = *gut[bi];
+        for (size_t r = 0; r < g.rigs.size(); ++r) {
+            rigs_.push_back(Ort{ bi, g.rigs[r] });
+            netz_.rigKey.push_back(g.knoten[g.rigs[r]].key);
+            netz_.rigDofs.werte.insert(netz_.rigDofs.werte.end(), g.rigDofs.Von(r), g.rigDofs.Bis(r));
+            netz_.rigDofs.Zu();
+            netz_.rigStarts.werte.insert(netz_.rigStarts.werte.end(), g.rigStarts.Von(r), g.rigStarts.Bis(r));
+            netz_.rigStarts.Zu();
+            netz_.rigSets.werte.insert(netz_.rigSets.werte.end(), g.rigSets.Von(r), g.rigSets.Bis(r));
+            netz_.rigSets.Zu();
+        }
+        for (const BankErgebnis::Controller& c : g.controller) {
+            Steuer& z = steuer[c.anim];
+            if (c.name != Netz::kOhne && (z.bank == nullptr || z.bank->texte[z.name] == '\0')) { z.bank = &g; z.name = c.name; }
+            if (z.fps == 0.0f) z.fps = c.fps;
+            ++z.zahl;
+        }
+        for (const ClipEintrag& c : g.clips) { clips_.push_back(c); clips_.back().bank = bi; }
+    }
     for (ClipEintrag& c : clips_) {
-        const auto it = controller_.find(c.key);
-        if (it == controller_.end()) continue;
-        c.anzeige = it->second.first;
-        c.fps = it->second.second;
-        c.controller = controllerZahl_[c.key];
+        uint64_t k = 0;
+        const auto it = KeyAusText(c.key, k) ? steuer.find(k) : steuer.end();
+        if (it == steuer.end()) continue;
+        if (it->second.bank != nullptr) c.anzeige = it->second.bank->texte.c_str() + it->second.name;
+        c.fps = it->second.fps;
+        c.controller = it->second.zahl;
     }
-    controller_.clear();
-    controllerZahl_.clear();
     return true;
 }
 
-void Quelle::SlotsVon(const std::string& key, int tiefe, std::set<std::string>& gesehen, std::vector<std::string>& namen) {
-    if (tiefe > 6 || gesehen.count(key)) return;
-    gesehen.insert(key);
-    const auto it = nachKey_.find(key);
-    if (it == nachKey_.end()) return;
-    fbgd::Datensatz ds;
-    const fbgd::Eintrag* e = Satz(it->second, ds);
-    if (e == nullptr) return;
-    if (e->klassenName == "LayoutAsset") {
-        if (const fbgd::Wert* sl = fbgd::Feld(ds.felder, "Slots")) {
-            for (const auto& satz : sl->saetze) {
-                std::string n;
-                for (const auto& p : satz) if (p.first == "Name" && p.second.textDa) n = p.second.text;
-                namen.push_back(n);
-            }
-        }
-    }
-    for (const char* feld : { "LayoutAssets", "Children" }) {
-        if (const fbgd::Wert* w = fbgd::Feld(ds.felder, feld)) {
-            for (const fbgd::Wert& k : w->werte) SlotsVon(k.text, tiefe + 1, gesehen, namen);
-        }
-    }
-}
-
-const std::vector<long long>& Quelle::RigDofs(size_t r) {
-    auto it = rigDofs_.find(r);
-    if (it != rigDofs_.end()) return it->second;
-    fbgd::Datensatz ds;
-    std::vector<long long> v;
-    if (Satz(rigs_[r], ds) != nullptr) v = Ganze(ds.felder, "DofIds");
-    return rigDofs_.emplace(r, std::move(v)).first->second;
+// Slotnamen eines DofSets: der LayoutAsset selbst, dann seine LayoutAssets und Children.
+void Quelle::SlotsVon(uint32_t knoten, int tiefe, std::set<uint32_t>& gesehen, std::vector<std::string>& namen) const {
+    if (knoten == Netz::kOhne || tiefe > 6 || !gesehen.insert(knoten).second) return;
+    for (const uint32_t* s = netz_.slots.Von(knoten); s != netz_.slots.Bis(knoten); ++s) namen.push_back(netz_.Text(*s));
+    for (const uint32_t* k = netz_.kanten.Von(knoten); k != netz_.kanten.Bis(knoten); ++k)
+        if (*k >> 28 == Netz::kKind) SlotsVon(*k & Netz::kNummer, tiefe + 1, gesehen, namen);
 }
 
 const std::pair<std::vector<std::string>, std::string>& Quelle::RigNamen(size_t r) {
     auto it = rigNamen_.find(r);
     if (it != rigNamen_.end()) return it->second;
     std::pair<std::vector<std::string>, std::string> aus;
-    fbgd::Datensatz ds;
-    if (Satz(rigs_[r], ds) != nullptr) {
-        const std::vector<long long> dofs = Ganze(ds.felder, "DofIds");
-        aus.first.assign(dofs.size(), std::string());
-        if (const fbgd::Wert* k = fbgd::Feld(ds.felder, "__key")) aus.second = k->text;
-        const std::vector<long long> starts = Ganze(ds.felder, "DofSetIdIndices");
-        const fbgd::Wert* sets = fbgd::Feld(ds.felder, "RigDofSets");
-        if (sets != nullptr) {
-            for (size_t k = 0; k < sets->werte.size() && k < starts.size(); ++k) {
-                std::vector<std::string> namen;
-                std::set<std::string> gesehen;
-                SlotsVon(sets->werte[k].text, 0, gesehen, namen);
-                for (size_t i = 0; i < namen.size(); ++i) {
-                    const long long pl = starts[k] + static_cast<long long>(i);
-                    if (pl >= 0 && static_cast<size_t>(pl) < aus.first.size()) aus.first[static_cast<size_t>(pl)] = namen[i];
-                }
-            }
+    aus.first.assign(netz_.rigDofs.Laenge(r), std::string());
+    aus.second = KeyAlsText(netz_.rigKey[r]);
+    const int64_t* starts = netz_.rigStarts.Von(r);
+    for (size_t k = 0; k < netz_.rigSets.Laenge(r) && k < netz_.rigStarts.Laenge(r); ++k) {
+        std::vector<std::string> namen;
+        std::set<uint32_t> gesehen;
+        SlotsVon(netz_.Nummer(netz_.rigSets.Von(r)[k]), 0, gesehen, namen);
+        for (size_t i = 0; i < namen.size(); ++i) {
+            const long long pl = starts[k] + static_cast<long long>(i);
+            if (pl >= 0 && static_cast<size_t>(pl) < aus.first.size()) aus.first[static_cast<size_t>(pl)] = namen[i];
         }
     }
     return rigNamen_.emplace(r, std::move(aus)).first->second;
@@ -942,126 +1131,138 @@ Quelle::Reichweite Quelle::FolgeFuerHeld(const std::vector<std::string>& startKe
 
 Quelle::Reichweite Quelle::FolgeFuerZustaende(const std::vector<std::string>& startKeys,
                                              const std::map<std::string, std::vector<int>>& zustaende, size_t maxKnoten) {
+    // 1.49.0: laeuft durch das Netz im Speicher statt durch die Baenke - dieselben Regeln in derselben Reihenfolge.
     Reichweite r;
-    std::set<std::string> gesehen, gesehenTreffer;
-    std::vector<std::pair<std::string, bool>> offen;
-    std::map<std::string, int> enumBool;                       // 1 passt, 0 passt nicht, -1 unbekannte Groesse
-    auto erlaubt = [&](const std::string& gs, int wert) {
-        const auto it = zustaende.find(gs);
-        if (it == zustaende.end()) return -1;
-        for (int x : it->second) if (x == wert) return 1;
-        return 0;
-    };
-    auto bedingung = [&](const std::string& k) -> int {
-        const auto da = enumBool.find(k);
-        if (da != enumBool.end()) return da->second;
-        int erg = -1;
-        const auto o = nachKey_.find(k);
-        if (o != nachKey_.end()) {
-            fbgd::Datensatz d;
-            const fbgd::Eintrag* e = Satz(o->second, d);
-            if (e != nullptr && e->klassenName == "EnumBoolAsset") {
-                const fbgd::Wert* quelle = fbgd::Feld(d.felder, "Source");
-                const fbgd::Wert* wert = fbgd::Feld(d.felder, "Value");
-                if (quelle != nullptr && wert != nullptr) erg = erlaubt(quelle->text, static_cast<int>(wert->ganz));
-            }
+    const Netz& n = netz_;
+    std::unordered_map<uint32_t, const std::vector<int>*> erlaubt;
+    for (const auto& z : zustaende) { const uint32_t k = n.Nummer(z.first); if (k != Netz::kOhne) erlaubt[k] = &z.second; }
+    const uint32_t clController = n.KlasseNr("ClipControllerAsset"), clUebergang = n.KlasseNr("StateFlowTransitionAsset"),
+                   clEintrag = n.KlasseNr("SignalChooserEntryAsset"), clWahl = n.KlasseNr("IndexChooserControllerAsset");
+    std::vector<char> istClip(n.klassen.size(), 0);
+    for (size_t i = 0; i < n.klassen.size(); ++i) istClip[i] = EndetAuf(n.klassen[i], "AnimationAsset") ? 1 : 0;
+    std::vector<size_t> typen(n.klassen.size(), 0);
+    std::vector<uint8_t> gesehen(n.Zahl(), 0);                 // 1 = erreicht, 2 = ueber eine passende Bedingung erreicht
+    std::vector<std::pair<uint32_t, bool>> offen;
+    // EnumBool-Bedingung: 1 passt, 0 passt nicht, -1 unbekannte Groesse
+    auto bedingung = [&](uint32_t k) {
+        for (const uint32_t* e = n.kanten.Von(k); e != n.kanten.Bis(k); ++e) {
+            if (*e >> 28 != Netz::kQuelle) continue;
+            const auto it = erlaubt.find(*e & Netz::kNummer);
+            if (it == erlaubt.end()) return -1;
+            for (int x : *it->second) if (x == n.zahl[k]) return 1;
+            return 0;
         }
-        enumBool[k] = erg;
-        return erg;
+        return -1;
     };
-    auto pruefe = [&](const fbgd::Wert* wahr, const fbgd::Wert* falsch) {
+    // 0 = frei, 1 = gesperrt (Bedingung gilt nicht), 2 = passend erfuellt
+    auto pruefe = [&](uint32_t k) {
         bool trifft = false;
-        if (wahr != nullptr) for (const fbgd::Wert& x : wahr->werte) { if (x.text.size() != 16) continue; const int b = bedingung(x.text); if (b == 0) return 1; if (b == 1) trifft = true; }
-        if (falsch != nullptr) for (const fbgd::Wert& x : falsch->werte) { if (x.text.size() != 16) continue; if (bedingung(x.text) == 1) return 1; }
+        for (const uint32_t* e = n.kanten.Von(k); e != n.kanten.Bis(k); ++e) {
+            if (*e >> 28 != Netz::kWahr) continue;
+            const int b = bedingung(*e & Netz::kNummer);
+            if (b == 0) return 1;
+            if (b == 1) trifft = true;
+        }
+        for (const uint32_t* e = n.kanten.Von(k); e != n.kanten.Bis(k); ++e)
+            if (*e >> 28 == Netz::kFalsch && bedingung(*e & Netz::kNummer) == 1) return 1;
         return trifft ? 2 : 0;
     };
-    auto schiebe = [&](const std::string& k, bool treffer) {
-        if (!nachKey_.count(k)) return;
-        if (treffer) { if (gesehenTreffer.insert(k).second) { gesehen.insert(k); offen.push_back({ k, true }); } }
-        else if (!gesehenTreffer.count(k) && gesehen.insert(k).second) offen.push_back({ k, false });
+    auto schiebe = [&](uint32_t k, bool treffer) {
+        if (k >= n.Zahl()) return;                              // in keiner Bank
+        if (treffer ? gesehen[k] == 2 : gesehen[k] != 0) return;
+        gesehen[k] = treffer ? 2 : 1;
+        offen.push_back({ k, treffer });
     };
-    for (const std::string& k : startKeys) if (nachKey_.count(k) && !gesehen.count(k)) { schiebe(k, false); ++r.startGefunden; }
+    auto merkeClip = [&](uint32_t k, bool treffer) {
+        const std::string t = KeyAlsText(n.KeyVon(k));
+        r.clips.insert(t);
+        if (treffer) r.clipsHeld.insert(t);
+    };
+    for (const std::string& k : startKeys) {
+        const uint32_t nr = n.Nummer(k);
+        if (nr != Netz::kOhne && gesehen[nr] == 0) { schiebe(nr, false); ++r.startGefunden; }
+    }
+    std::vector<uint32_t> auswahl, sortiert;
     while (!offen.empty()) {
         if (r.knoten >= maxKnoten) { r.abgebrochen = true; break; }
-        const std::string key = offen.back().first;
+        const uint32_t k = offen.back().first;
         bool treffer = offen.back().second;
         offen.pop_back();
         ++r.knoten;
-        const auto it = nachKey_.find(key);
-        if (it == nachKey_.end()) continue;
-        fbgd::Datensatz ds;
-        const fbgd::Eintrag* e = Satz(it->second, ds);
-        if (e == nullptr) continue;
-        const std::string& kl = e->klassenName;
-        ++r.typen[kl];
-        if (EndetAuf(kl, "AnimationAsset")) { r.clips.insert(key); if (treffer) r.clipsHeld.insert(key); continue; }
-        if (kl == "ClipControllerAsset") {
-            if (const fbgd::Wert* a = fbgd::Feld(ds.felder, "Anim")) if (!a->text.empty()) { r.clips.insert(a->text); if (treffer) r.clipsHeld.insert(a->text); }
-        }
-        if (kl == "StateFlowTransitionAsset" || kl == "SignalChooserEntryAsset") {
-            const bool uebergang = kl == "StateFlowTransitionAsset";
-            const int p = pruefe(fbgd::Feld(ds.felder, uebergang ? "ConditionsRequiredTrue" : "TrueSignals"),
-                                 fbgd::Feld(ds.felder, uebergang ? "ConditionsRequiredFalse" : "FalseSignals"));
+        const uint32_t kl = n.klasse[k];
+        ++typen[kl];
+        if (istClip[kl]) { merkeClip(k, treffer); continue; }
+        const uint32_t* von = n.kanten.Von(k);
+        const uint32_t* bis = n.kanten.Bis(k);
+        if (kl == clController)
+            for (const uint32_t* e = von; e != bis; ++e) if (*e >> 28 == Netz::kAnim) merkeClip(*e & Netz::kNummer, treffer);
+        if (kl == clUebergang || kl == clEintrag) {
+            const int p = pruefe(k);
             if (p == 1) continue;
             if (p == 2) treffer = true;
         }
-        std::vector<std::string> keys;
-        std::string weiche;
-        const fbgd::Wert* auswahl = kl == "IndexChooserControllerAsset" ? fbgd::Feld(ds.felder, "ChoiceAssetList") : nullptr;
-        for (const auto* fs : { &ds.basis, &ds.felder })
-            for (const auto& p : *fs) {
-                if (p.first == "__key" || p.first == "__base") continue;
-                if (auswahl != nullptr && &p.second == auswahl) continue;
-                if (auswahl != nullptr && p.second.art == fbgd::Wert::Art::Hex && p.second.text.size() == 16 && zustaende.count(p.second.text)) weiche = p.second.text;
-                std::vector<std::string> teil;
-                SammleKeys(p.second, teil);
-                for (const std::string& k : teil) keys.push_back(k);
-            }
-        for (const std::string& k : keys) schiebe(k, treffer);
-        if (auswahl != nullptr) {
-            if (!weiche.empty()) {
-                // 1.05.0: Steht auf dem Platz der Figur derselbe Clip wie auf den
-                // meisten anderen Plaetzen, ist das die VORGABE des Automaten und
-                // nicht ihre eigene Animation. Gemessen an Boba Fett: er hat keine
-                // eigenen Nahkampf-Clips, deshalb stand auf seinem Platz Lukes
-                // bzw. Reys Clip - im Fenster sah es aus, als benutze er Lukes
-                // Animationen. Solche Vorgaben werden weiter verfolgt, aber nicht
-                // mehr der Figur zugerechnet.
-                std::map<std::string, size_t> haeufig;
-                for (const fbgd::Wert& x : auswahl->werte) if (!x.text.empty()) ++haeufig[x.text];
-                size_t groesste = 0;
-                std::string vorgabe;
-                for (const auto& h : haeufig) if (h.second > groesste) { groesste = h.second; vorgabe = h.first; }
-                const bool vieleGleich = groesste * 2 >= auswahl->werte.size();      // Mehrheit = Vorgabe
-                const auto zw = zustaende.find(weiche);
-                for (int v : zw->second) {
-                    if (v < 0 || static_cast<size_t>(v) >= auswahl->werte.size()) continue;
-                    const std::string& ziel = auswahl->werte[static_cast<size_t>(v)].text;
-                    schiebe(ziel, !(vieleGleich && ziel == vorgabe));
-                }
-            } else {
-                for (const fbgd::Wert& x : auswahl->werte) schiebe(x.text, treffer);
-            }
+        const std::vector<int>* weiche = nullptr;
+        for (const uint32_t* e = von; e != bis; ++e) {
+            const uint32_t art = *e >> 28, ziel = *e & Netz::kNummer;
+            if (art != Netz::kVerweis && art != Netz::kDirekt) continue;
+            if (art == Netz::kDirekt) { const auto it = erlaubt.find(ziel); if (it != erlaubt.end()) weiche = it->second; }
+            schiebe(ziel, treffer);
+        }
+        if (kl != clWahl) continue;
+        auswahl.clear();
+        for (const uint32_t* e = von; e != bis; ++e) if (*e >> 28 == Netz::kAuswahl) auswahl.push_back(*e & Netz::kNummer);
+        if (weiche == nullptr) { for (uint32_t z : auswahl) schiebe(z, treffer); continue; }
+        // 1.05.0: Steht auf dem Platz der Figur derselbe Clip wie auf den
+        // meisten anderen Plaetzen, ist das die VORGABE des Automaten und
+        // nicht ihre eigene Animation. Gemessen an Boba Fett: er hat keine
+        // eigenen Nahkampf-Clips, deshalb stand auf seinem Platz Lukes
+        // bzw. Reys Clip - im Fenster sah es aus, als benutze er Lukes
+        // Animationen. Solche Vorgaben werden weiter verfolgt, aber nicht
+        // mehr der Figur zugerechnet.
+        sortiert = auswahl;
+        std::sort(sortiert.begin(), sortiert.end(), [&](uint32_t a, uint32_t b) { return n.KeyVon(a) < n.KeyVon(b); });
+        size_t groesste = 0;
+        uint32_t vorgabe = Netz::kOhne;
+        for (size_t a = 0; a < sortiert.size();) {
+            size_t e = a;
+            while (e < sortiert.size() && sortiert[e] == sortiert[a]) ++e;
+            if (e - a > groesste) { groesste = e - a; vorgabe = sortiert[a]; }
+            a = e;
+        }
+        const bool vieleGleich = groesste * 2 >= auswahl.size();             // Mehrheit = Vorgabe
+        for (int v : *weiche) {
+            if (v < 0 || static_cast<size_t>(v) >= auswahl.size()) continue;
+            const uint32_t ziel = auswahl[static_cast<size_t>(v)];
+            schiebe(ziel, !(vieleGleich && ziel == vorgabe));
         }
     }
+    for (size_t i = 0; i < typen.size(); ++i) if (typen[i] != 0) r.typen[n.klassen[i]] = typen[i];
     return r;
 }
 
 std::vector<Quelle::Fund> Quelle::SucheAssets(const std::string& bankTeil, const std::string& klasseTeil, const std::string& nameTeil, size_t maxTreffer) {
     std::vector<Fund> aus;
+    std::vector<char> bankGut(bankName_.size()), klasseGut(netz_.klassen.size());
+    for (size_t i = 0; i < bankGut.size(); ++i) bankGut[i] = bankTeil.empty() || bankName_[i].find(bankTeil) != std::string::npos;
+    for (size_t i = 0; i < klasseGut.size(); ++i) klasseGut[i] = klasseTeil.empty() || netz_.klassen[i].find(klasseTeil) != std::string::npos;
+    uint32_t i = 0;                                              // Netz und nachKey_ stehen in derselben Reihenfolge
     for (const auto& kv : nachKey_) {
+        const uint32_t k = i++;
         if (aus.size() >= maxTreffer) break;
-        const std::string& bank = BankName(kv.second.bank);
-        if (!bankTeil.empty() && bank.find(bankTeil) == std::string::npos) continue;
-        fbgd::Datensatz ds;
-        const fbgd::Eintrag* e = Satz(kv.second, ds);
-        if (e == nullptr) continue;
-        if (!klasseTeil.empty() && e->klassenName.find(klasseTeil) == std::string::npos) continue;
-        const std::string name = ds.nameDa ? ds.name : std::string();
+        if (!bankGut[kv.second.bank] || !klasseGut[netz_.klasse[k]]) continue;
+        const std::string name = netz_.name[k] == Netz::kOhne ? std::string() : std::string(netz_.Text(netz_.name[k]));
         if (!nameTeil.empty() && name.find(nameTeil) == std::string::npos) continue;
-        aus.push_back({ kv.first, name, e->klassenName, bank });
+        aus.push_back({ kv.first, name, netz_.Klasse(k), bankName_[kv.second.bank] });
     }
     return aus;
+}
+
+bool Quelle::NameVon(const std::string& key, std::string& name, bool& nameDa) const {
+    const uint32_t k = netz_.Nummer(key);
+    if (k == Netz::kOhne) return false;
+    nameDa = netz_.name[k] != Netz::kOhne;
+    name = nameDa ? std::string(netz_.Text(netz_.name[k])) : std::string();
+    return true;
 }
 
 bool Quelle::LiesAsset(const std::string& key, fbgd::Datensatz& ds, std::string& klasse) {
@@ -1105,44 +1306,46 @@ Quelle::Reichweite Quelle::Folge(const std::vector<std::string>& startKeys, size
     return r;
 }
 
-const std::set<long long>& Quelle::RigDofSet(size_t rig) {
-    const auto da = rigDofSet_.find(rig);
-    if (da != rigDofSet_.end()) return da->second;
-    const std::vector<long long>& d = RigDofs(rig);
-    return rigDofSet_.emplace(rig, std::set<long long>(d.begin(), d.end())).first->second;
+// Welches Rig kennt welche DofId? Einmal je Sitzung als Bitfeld (578 Rigs, 1.49.0).
+void Quelle::BaueRigBits() {
+    if (!dofNr_.empty() || netz_.rigKey.empty()) return;
+    for (int64_t x : netz_.rigDofs.werte) dofNr_.emplace(x, static_cast<uint32_t>(dofNr_.size()));
+    rigBreite_ = (netz_.rigKey.size() + 63) / 64;
+    rigBits_.assign(dofNr_.size() * rigBreite_, 0);
+    for (size_t r = 0; r < netz_.rigKey.size(); ++r)
+        for (const int64_t* x = netz_.rigDofs.Von(r); x != netz_.rigDofs.Bis(r); ++x)
+            rigBits_[dofNr_.find(*x)->second * rigBreite_ + r / 64] |= uint64_t{ 1 } << (r % 64);
 }
 
-const Quelle::NamenErgebnis& Quelle::NamenFuer(const fbgd::Felder& basis) {
-    const fbgd::Wert* w = fbgd::Feld(basis, "ChannelToDofAsset");
-    const std::string schl = w != nullptr ? w->text : std::string();
-    const auto da = namenCache_.find(schl);
+const Quelle::NamenErgebnis& Quelle::NamenFuer(uint64_t kette) {
+    const auto da = namenCache_.find(kette);
     if (da != namenCache_.end()) return da->second;
     NamenErgebnis ne;
-    std::vector<long long> dofIds;
-    const auto it = nachKey_.find(schl);
-    if (it != nachKey_.end()) {
-        fbgd::Datensatz cd;
-        if (Satz(it->second, cd) != nullptr) dofIds = Ganze(cd.felder, "DofIds");
-    }
+    std::vector<int64_t> dofIds;
+    const uint32_t knoten = kette != 0 ? netz_.Nummer(kette) : Netz::kOhne;
+    if (knoten != Netz::kOhne) dofIds.assign(netz_.dofs.Von(knoten), netz_.dofs.Bis(knoten));
     ne.dofs = dofIds.size();
     ne.namen.assign(dofIds.size(), std::string());
     if (!dofIds.empty()) {
-        HoleAlleRigs();                                                    // 1.49.0: alle auf einmal, jede Bank nur einmal
-        const std::set<long long> gesucht(dofIds.begin(), dofIds.end());
-        size_t bester = rigs_.size(), besteDeckung = 0;
-        for (size_t r = 0; r < rigs_.size(); ++r) {
-            const std::set<long long>& vorrat = RigDofSet(r);              // 1.12.0: einmal gebaut
-            if (vorrat.empty()) continue;
-            size_t drin = 0;
-            for (long long x : gesucht) if (vorrat.count(x)) ++drin;
-            if (drin > besteDeckung) { besteDeckung = drin; bester = r; }
-            if (besteDeckung == gesucht.size()) break;                     // vollstaendig, Suche beenden
+        BaueRigBits();
+        const size_t rigs = netz_.rigKey.size();
+        auto bits = [&](int64_t x) -> const uint64_t* { const auto it = dofNr_.find(x); return it == dofNr_.end() ? nullptr : rigBits_.data() + it->second * rigBreite_; };
+        std::vector<int64_t> gesucht = dofIds;
+        std::sort(gesucht.begin(), gesucht.end());
+        gesucht.erase(std::unique(gesucht.begin(), gesucht.end()), gesucht.end());
+        std::vector<uint32_t> deckung(rigs, 0);
+        for (int64_t x : gesucht) {
+            const uint64_t* b = bits(x);
+            if (b == nullptr) continue;
+            for (size_t r = 0; r < rigs; ++r) deckung[r] += static_cast<uint32_t>(b[r / 64] >> (r % 64) & 1);
         }
-        if (bester < rigs_.size() && besteDeckung >= std::max<size_t>(1, gesucht.size() * 9 / 10)) {
+        size_t bester = rigs, besteDeckung = 0;                            // das erste Rig mit der groessten Deckung
+        for (size_t r = 0; r < rigs; ++r) if (deckung[r] > besteDeckung) { besteDeckung = deckung[r]; bester = r; }
+        if (bester < rigs && besteDeckung >= std::max<size_t>(1, gesucht.size() * 9 / 10)) {
             const auto& rn = RigNamen(bester);
-            const std::vector<long long>& d = RigDofs(bester);
-            std::map<long long, size_t> stelle;
-            for (size_t i = 0; i < d.size(); ++i) stelle[d[i]] = i;
+            const int64_t* d = netz_.rigDofs.Von(bester);
+            std::unordered_map<int64_t, size_t> stelle;
+            for (size_t i = 0; i < netz_.rigDofs.Laenge(bester); ++i) stelle[d[i]] = i;
             ne.rig = rn.second;
             ne.rigTreffer = besteDeckung;
             for (size_t k = 0; k < dofIds.size(); ++k) {
@@ -1157,41 +1360,33 @@ const Quelle::NamenErgebnis& Quelle::NamenFuer(const fbgd::Felder& basis) {
             // liefen in Max ins Leere. Fehlende DofIds werden in den uebrigen
             // Rigs gesucht; ein Name gilt nur, wenn ALLE Rigs, die die DofId
             // kennen, denselben Namen dafuer fuehren.
-            if (ne.benannt < dofIds.size()) {
-                for (size_t k = 0; k < dofIds.size(); ++k) {
-                    if (!ne.namen[k].empty()) continue;
-                    std::string name;
-                    bool einig = true;
-                    for (size_t r = 0; r < rigs_.size() && einig; ++r) {
-                        if (r == bester || RigDofSet(r).count(dofIds[k]) == 0) continue;
-                        const std::vector<long long>& d2 = RigDofs(r);
-                        const auto& rn2 = RigNamen(r);
-                        for (size_t i = 0; i < d2.size(); ++i) {
-                            if (d2[i] != dofIds[k] || i >= rn2.first.size() || rn2.first[i].empty()) continue;
-                            if (name.empty()) name = rn2.first[i];
-                            else if (name != rn2.first[i]) einig = false;
-                            break;
-                        }
+            for (size_t k = 0; k < dofIds.size() && ne.benannt < dofIds.size(); ++k) {
+                if (!ne.namen[k].empty()) continue;
+                const uint64_t* b = bits(dofIds[k]);
+                if (b == nullptr) continue;
+                std::string name;
+                bool einig = true;
+                for (size_t r = 0; r < rigs && einig; ++r) {
+                    if (r == bester || (b[r / 64] >> (r % 64) & 1) == 0) continue;
+                    const int64_t* d2 = netz_.rigDofs.Von(r);
+                    const auto& rn2 = RigNamen(r);
+                    for (size_t i = 0; i < netz_.rigDofs.Laenge(r); ++i) {
+                        if (d2[i] != dofIds[k] || i >= rn2.first.size() || rn2.first[i].empty()) continue;
+                        if (name.empty()) name = rn2.first[i];
+                        else if (name != rn2.first[i]) einig = false;
+                        break;
                     }
-                    if (!name.empty() && einig) { ne.namen[k] = name; ++ne.benannt; ++ne.nachbenannt; }
-                    else if (!name.empty()) ++ne.uneinig;
                 }
+                if (!name.empty() && einig) { ne.namen[k] = name; ++ne.benannt; ++ne.nachbenannt; }
+                else if (!name.empty()) ++ne.uneinig;
             }
         }
     }
-    rigsNeu_ = true;
-    return namenCache_.emplace(schl, std::move(ne)).first->second;
+    return namenCache_.emplace(kette, std::move(ne)).first->second;
 }
 
 bool Quelle::Kanalnamen(const ClipEintrag& c, std::vector<std::string>& namen, std::string& rig, size_t& benannt) {
-    // 1.11.0: ueber denselben Zwischenspeicher wie Entpacke. Vorher suchte jede
-    // Abfrage neu durch alle Rigs - im Labor waren das 40 Minuten je Fahrzeug.
-    namen.clear();
-    rig.clear();
-    benannt = 0;
-    fbgd::Datensatz ds;
-    if (Satz(Ort{ c.bank, c.eintrag }, ds) == nullptr) return false;
-    const NamenErgebnis& ne = NamenFuer(ds.basis);
+    const NamenErgebnis& ne = NamenFuer(c.kette);              // 1.49.0: der Verweis steht im Verzeichnis, keine Bank noetig
     namen = ne.namen;
     rig = ne.rig;
     benannt = ne.benannt;
@@ -1215,6 +1410,7 @@ bool Quelle::FindeEintrag(const std::string& key, ClipEintrag& aus) {
     aus.name = ds.nameDa ? ds.name : std::string();
     aus.key = key;
     if (const fbgd::Wert* w = fbgd::Feld(ds.basis, "CodecType")) aus.codec = fbgd::Codec(w->ganz);
+    aus.kette = KetteAus(ds.basis);
     return true;
 }
 
@@ -1244,7 +1440,7 @@ void Quelle::EntpackeViele(const std::vector<ClipEintrag>& liste, std::vector<Cl
             });
             b = nullptr;                                                          // NamenFuer kann den Bankspeicher leeren
             std::vector<const NamenErgebnis*> namen(n, nullptr);                  // Eintraege einer std::map behalten ihren Platz
-            for (size_t k = 0; k < n; ++k) if (da[k]) namen[k] = &NamenFuer(ds[k].basis);
+            for (size_t k = 0; k < n; ++k) if (da[k]) namen[k] = &NamenFuer(KetteAus(ds[k].basis));
             fbparallel::Parallel(n, [&](size_t k) {
                 const size_t i = kv.second[von + k];
                 if (!da[k]) { fehler[i] = "Bank nicht lesbar"; return; }
@@ -1257,43 +1453,13 @@ void Quelle::EntpackeViele(const std::vector<ClipEintrag>& liste, std::vector<Cl
     }
 }
 
-// ------------------------------------------------------------
-//  Skelette merken (1.49.0): Die Suche nach den Knochennamen braucht die
-//  DofIds ALLER Rigs, und die stehen ueber alle Baenke verteilt - beim ersten
-//  Laden nach jedem Start von Max kostete das Sekunden. Gemerkt wird genau,
-//  was RigDofs, RigNamen und NamenFuer ermittelt haben, gebunden an die
-//  Kopfnummer des Spiels wie die Clipliste.
-// ------------------------------------------------------------
-void Quelle::HoleAlleRigs() {
-    std::map<size_t, std::vector<size_t>> jeBank;
-    for (size_t r = 0; r < rigs_.size(); ++r) if (rigDofs_.find(r) == rigDofs_.end()) jeBank[rigs_[r].bank].push_back(r);
-    if (jeBank.empty()) return;
-    for (const auto& kv : jeBank) {                        // eine Bank nach der anderen (bis 317 MB); entpackt wird sie auf mehreren Kernen
-        const auto da = cache_.find(kv.first);
-        BankDaten neu;
-        std::string f;
-        const BankDaten* b = da != cache_.end() ? &da->second : nullptr;
-        if (b == nullptr && spiel_->HoleNachSha1(bankSha_[kv.first], neu.first, f) && fbgd::LiesBank(neu.first, neu.second, f)) b = &neu;
-        for (size_t r : kv.second) {
-            std::vector<long long> v;
-            if (b != nullptr && rigs_[r].eintrag < b->second.eintraege.size()) {
-                fbgd::Datensatz ds;
-                fbgd::LiesDatensatz(b->first, b->second, b->second.eintraege[rigs_[r].eintrag], ds, 0, true);
-                v = Ganze(ds.felder, "DofIds");
-            }
-            rigDofs_.emplace(r, std::move(v));
-        }
-    }
-    rigsNeu_ = true;
-}
-
 bool Quelle::Entpacke(const ClipEintrag& c, Clip& aus, std::string& fehler) {
     aus = Clip();
     fbgd::Datensatz ds;
     const fbgd::Eintrag* e = Satz(Ort{ c.bank, c.eintrag }, ds, true);
     if (e == nullptr) { fehler = "Bank nicht lesbar"; return false; }
     const std::string klasse = e->klassenName;              // vor NamenFuer - das kann den Bankspeicher leeren
-    return Dekodiere(c, bankName_[c.bank], klasse, ds, NamenFuer(ds.basis), aus, fehler);
+    return Dekodiere(c, bankName_[c.bank], klasse, ds, NamenFuer(KetteAus(ds.basis)), aus, fehler);
 }
 
 // Nur aus dem gelesenen Datensatz und den Namen - fasst nichts Gemeinsames an und laeuft deshalb auf mehreren Kernen.
@@ -1421,7 +1587,8 @@ namespace {
 const char kCacheMagic[8] = { 'F', 'B', 'C', 'L', 'I', 'P', 'S', '1' };
 // 3 (1.48.0): 33 Baenke ohne Kopf/mit GD.DATA kommen dazu (58 Clips mehr).
 // 4 (1.48.0): TrimOffset/TrimmedDuration je Clip.
-const uint32_t kCacheFassung = 4;
+// 5 (1.49.0): Kanalliste je Clip und das ANT-Netz (fbnetz.h) am Ende.
+const uint32_t kCacheFassung = 5;
 
 struct Schreiber {
     std::vector<uint8_t> b;
@@ -1466,8 +1633,9 @@ bool Quelle::Speichere(const std::string& utf8Pfad, int64_t kopfnummer, std::str
         w.U32(static_cast<uint32_t>(c.bank)); w.U32(static_cast<uint32_t>(c.eintrag));
         w.Str(c.name); w.Str(c.klasse); w.Str(c.codec); w.Str(c.key); w.Str(c.anzeige);
         w.U32(static_cast<uint32_t>(c.endFrame)); w.F32(c.fps); w.U32(static_cast<uint32_t>(c.controller));
-        w.F32(c.trimStart); w.F32(c.trimDauer);
+        w.F32(c.trimStart); w.F32(c.trimDauer); w.U64(c.kette);
     }
+    netz_.Schreibe(w.b);
     w.b.insert(w.b.end(), kCacheMagic, kCacheMagic + 8);          // Endmarke: Datei vollstaendig
     return fbdatei::SchreibeAlles(utf8Pfad, w.b, fehler);
 }
@@ -1487,102 +1655,29 @@ bool Quelle::Lade(fbgame::Spiel& spiel, const std::string& utf8Pfad, int64_t kop
     const uint32_t nb = r.U32();
     for (uint32_t i = 0; i < nb && r.ok; ++i) { q.bankName_.push_back(r.Str()); q.bankSha_.push_back(r.Str()); }
     const uint32_t nk = r.U32();
-    for (uint32_t i = 0; i < nk && r.ok; ++i) { std::string k = r.Str(); Ort o; o.bank = r.U32(); o.eintrag = r.U32(); q.nachKey_.emplace(std::move(k), o); }
+    for (uint32_t i = 0; i < nk && r.ok; ++i) { std::string k = r.Str(); Ort o; o.bank = r.U32(); o.eintrag = r.U32(); q.nachKey_.emplace_hint(q.nachKey_.end(), std::move(k), o); }
     const uint32_t nr = r.U32();
     for (uint32_t i = 0; i < nr && r.ok; ++i) { Ort o; o.bank = r.U32(); o.eintrag = r.U32(); q.rigs_.push_back(o); }
     const uint32_t nc = r.U32();
+    if (!r.ok || nc > (d.size() - r.p) / 60) { grund = "Clipdatei beschaedigt"; return false; }     // jeder Clip braucht mindestens 60 Byte
     q.clips_.reserve(nc);
     for (uint32_t i = 0; i < nc && r.ok; ++i) {
         ClipEintrag c;
         c.bank = r.U32(); c.eintrag = r.U32();
         c.name = r.Str(); c.klasse = r.Str(); c.codec = r.Str(); c.key = r.Str(); c.anzeige = r.Str();
         c.endFrame = static_cast<int32_t>(r.U32()); c.fps = r.F32(); c.controller = r.U32();
-        c.trimStart = r.F32(); c.trimDauer = r.F32();
+        c.trimStart = r.F32(); c.trimDauer = r.F32(); c.kette = r.U64();
         if (c.bank >= q.bankName_.size()) { r.ok = false; break; }
         q.clips_.push_back(std::move(c));
     }
-    if (!r.ok || r.p + 8 != d.size()) { grund = "Clipdatei beschaedigt"; return false; }
+    if (!r.ok || !q.netz_.Lies(d, r.p) || r.p + 8 != d.size() || q.netz_.Zahl() != q.nachKey_.size() || q.netz_.rigKey.size() != q.rigs_.size()) {
+        grund = "Clipdatei beschaedigt";
+        return false;
+    }
+    for (const auto& kv : q.nachKey_) if (kv.second.bank >= q.bankName_.size()) { grund = "Clipdatei beschaedigt"; return false; }
     for (const Ort& o : q.rigs_) if (o.bank >= q.bankName_.size()) { grund = "Clipdatei beschaedigt"; return false; }
     *this = std::move(q);
     spiel_ = &spiel;
-    return true;
-}
-
-namespace { const char kRigMagic[8] = { 'F', 'B', 'R', 'I', 'G', 'S', '0', '1' }; }
-
-bool Quelle::SpeichereRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& fehler) {
-    if (!rigsNeu_) return true;
-    if (rigDofs_.size() != rigs_.size()) { fehler = "Rigs noch nicht vollstaendig gelesen"; return false; }
-    Schreiber w;
-    w.b.insert(w.b.end(), kRigMagic, kRigMagic + 8);
-    w.U64(static_cast<uint64_t>(kopfnummer));
-    w.U32(static_cast<uint32_t>(bankName_.size()));
-    w.U32(static_cast<uint32_t>(clips_.size()));
-    w.U32(static_cast<uint32_t>(rigs_.size()));
-    for (const auto& kv : rigDofs_) {
-        w.U32(static_cast<uint32_t>(rigs_[kv.first].bank)); w.U32(static_cast<uint32_t>(rigs_[kv.first].eintrag));
-        w.U32(static_cast<uint32_t>(kv.second.size()));
-        for (long long x : kv.second) w.U64(static_cast<uint64_t>(x));
-    }
-    w.U32(static_cast<uint32_t>(rigNamen_.size()));
-    for (const auto& kv : rigNamen_) {
-        w.U32(static_cast<uint32_t>(kv.first)); w.Str(kv.second.second); w.U32(static_cast<uint32_t>(kv.second.first.size()));
-        for (const std::string& n : kv.second.first) w.Str(n);
-    }
-    w.U32(static_cast<uint32_t>(namenCache_.size()));
-    for (const auto& kv : namenCache_) {
-        const NamenErgebnis& n = kv.second;
-        w.Str(kv.first); w.Str(n.rig);
-        for (size_t z : { n.benannt, n.rigTreffer, n.dofs, n.nachbenannt, n.uneinig, n.namen.size() }) w.U32(static_cast<uint32_t>(z));
-        for (const std::string& t : n.namen) w.Str(t);
-    }
-    w.b.insert(w.b.end(), kRigMagic, kRigMagic + 8);               // Endmarke: Datei vollstaendig
-    if (!fbdatei::SchreibeAlles(utf8Pfad, w.b, fehler)) return false;
-    rigsNeu_ = false;
-    return true;
-}
-
-bool Quelle::LadeRigs(const std::string& utf8Pfad, int64_t kopfnummer, std::string& grund) {
-    std::vector<uint8_t> d;
-    if (!fbdatei::LiesAlles(utf8Pfad, d, grund)) return false;
-    if (d.size() < 32 || std::memcmp(d.data(), kRigMagic, 8) != 0 || std::memcmp(d.data() + d.size() - 8, kRigMagic, 8) != 0) { grund = "keine vollstaendige Rigdatei"; return false; }
-    Leser r(d);
-    r.p = 8;
-    if (static_cast<int64_t>(r.U64()) != kopfnummer) { grund = "Spiel wurde aktualisiert (Kopfnummer anders)"; return false; }
-    if (r.U32() != bankName_.size() || r.U32() != clips_.size() || r.U32() != rigs_.size()) { grund = "Rigdatei gehoert zu einer anderen Clipliste"; return false; }
-    std::map<size_t, std::vector<long long>> dofs;
-    std::map<size_t, std::pair<std::vector<std::string>, std::string>> namen;
-    std::map<std::string, NamenErgebnis> ketten;
-    for (size_t i = 0; i < rigs_.size() && r.ok; ++i) {
-        if (r.U32() != rigs_[i].bank || r.U32() != rigs_[i].eintrag) { grund = "Rigdatei gehoert zu einer anderen Clipliste"; return false; }
-        const uint32_t n = r.U32();
-        std::vector<long long>& v = dofs[i];
-        for (uint32_t k = 0; k < n && r.ok; ++k) v.push_back(static_cast<long long>(r.U64()));
-    }
-    const uint32_t nn = r.U32();
-    for (uint32_t i = 0; i < nn && r.ok; ++i) {
-        const size_t rig = r.U32();
-        auto& z = namen[rig];
-        z.second = r.Str();
-        const uint32_t n = r.U32();
-        for (uint32_t k = 0; k < n && r.ok; ++k) z.first.push_back(r.Str());
-        if (rig >= rigs_.size()) r.ok = false;
-    }
-    const uint32_t nk = r.U32();
-    for (uint32_t i = 0; i < nk && r.ok; ++i) {
-        const std::string schl = r.Str();
-        NamenErgebnis& n = ketten[schl];
-        n.rig = r.Str();
-        n.benannt = r.U32(); n.rigTreffer = r.U32(); n.dofs = r.U32(); n.nachbenannt = r.U32(); n.uneinig = r.U32();
-        const uint32_t zahl = r.U32();
-        for (uint32_t k = 0; k < zahl && r.ok; ++k) n.namen.push_back(r.Str());
-    }
-    if (!r.ok || r.p + 8 != d.size()) { grund = "Rigdatei beschaedigt"; return false; }
-    rigDofs_ = std::move(dofs);
-    rigNamen_ = std::move(namen);
-    namenCache_ = std::move(ketten);
-    rigDofSet_.clear();
-    rigsNeu_ = false;
     return true;
 }
 
